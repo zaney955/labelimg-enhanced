@@ -244,8 +244,14 @@ class ModularArchitectureTest(unittest.TestCase):
         for name in ("common", "core", "utils"):
             self.assertFalse((PACKAGE_ROOT / name).exists())
 
-    def test_version_and_console_entry_are_the_3_0_contract(self):
-        self.assertEqual(labelimg.__version__, "3.0.1")
+    def test_release_metadata_matches_changelog_and_console_contract(self):
+        self.assertRegex(labelimg.__version__, r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
+        changelog = (REPOSITORY_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        latest_heading = next(
+            (line for line in changelog.splitlines() if line.startswith("## ")),
+            None,
+        )
+        self.assertEqual(latest_heading, f"## {labelimg.__version__}")
         project = (REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn(
             'labelImg = "labelimg.workbench.bootstrap:main"',
