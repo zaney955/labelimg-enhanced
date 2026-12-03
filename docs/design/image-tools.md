@@ -152,7 +152,7 @@ Pixel-only output retains the source path, filename, format, pixel dimensions, o
 
 Apply in the modal pixel-tool workspace closes it after success and refreshes the current Canvas image while preserving annotation content, selection, zoom, and pan. Geometry-changing Canvas tools instead apply their documented annotation transformation and geometry synchronization contract. The complete selected target set is prepared and validated before files change. Preparation is cancellable and leaves no user files behind. The short commit phase is not cancellable.
 
-Commit stages every encoded result beside its source, preflights recoverable system-trash support, rechecks source fingerprints, moves every original to recoverable trash, and atomically installs every result. Any failure rolls the complete batch back. A system that cannot guarantee an actionable recovery identity cannot commit an in-place image operation.
+Commit stages every encoded result beside its source, preflights the [recovery backend](undo-redo-and-file-recovery.md#windows-trash-adapter), rechecks source fingerprints, moves every original to recovery storage, and atomically installs every result. Any failure rolls the complete batch back. A system that cannot guarantee an actionable recovery identity cannot commit an in-place image operation.
 
 ## Recovery
 
@@ -160,7 +160,7 @@ Committed image processing does not enter annotation Undo or a tool's transient 
 
 The user may restore an explicit subset. That selected subset restores atomically after verifying that each dedicated processed file still matches its committed fingerprint. For a shared CreateML file, the affected image record must still match the committed result, while unrelated records may have changed and are preserved. Unselected images keep their processed files and recovery eligibility. Earlier entries remain available through File → Recent File Operations….
 
-One-click recovery is scoped to the current image workspace and clears when the workspace changes or the application exits. Originals remain in the system trash for manual recovery afterward. Image-processing recovery never overwrites an externally changed processed file.
+One-click recovery is scoped to the current image workspace and clears when the workspace changes or the application exits. Stored originals remain in system trash for manual recovery afterward. [Windows network files](undo-redo-and-file-recovery.md#windows-trash-adapter) use local Recycle Bin copies with an original-path record. Image-processing recovery never overwrites an externally changed processed file.
 
 ## Concurrency and failure reporting
 

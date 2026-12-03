@@ -411,7 +411,13 @@ class FileActionsMixin(ProgressiveImageActions):
             return self.file_path
         # Navigate from the displayed frame. Repeat events during a decode are
         # coalesced into this one step instead of accumulating invisible steps.
-        return projection.adjacent_visible(self.file_path, direction)
+        path = projection.adjacent_visible(self.file_path, direction)
+        # External moves/renames can leave stale rows until a directory refresh.
+        # Do not keep retrying a missing neighbor and trap the user between the
+        # remaining adjacent images. Keep rows/history intact for explicit refresh.
+        while path is not None and not os.path.isfile(path):
+            path = projection.adjacent_visible(path, direction)
+        return path
 
 
     def update_file_selection_count(self):

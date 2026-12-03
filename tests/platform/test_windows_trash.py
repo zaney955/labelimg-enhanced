@@ -12,12 +12,24 @@ from labelimg.platform.trash import (
     _delete_to_recycle_bin_raw,
     _interfaces,
     delete_to_recycle_bin,
+    is_network_path,
     probe_recycle_support,
     recycle_item_exists,
 )
 
 
 class WindowsTrashSafetyTest(unittest.TestCase):
+    def test_unc_paths_are_network_paths_without_querying_windows(self):
+        self.assertTrue(is_network_path(r"\\server\share\标注.xml"))
+        self.assertTrue(is_network_path(r"\\?\UNC\server\share\标注.xml"))
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows drive detection")
+    def test_drive_letter_detection_queries_the_drive_root(self):
+        with mock.patch("ctypes.windll.kernel32.GetDriveTypeW", side_effect=[4, 3]) as drive_type:
+            self.assertTrue(is_network_path(r"O:\labels\annotation.xml"))
+            self.assertFalse(is_network_path(r"C:\labels\annotation.xml"))
+        self.assertEqual(drive_type.call_args_list, [mock.call("O:\\"), mock.call("C:\\")])
+
     @unittest.skipUnless(os.name == "nt", "requires Windows shell APIs")
     def test_operation_flags_request_recycle_and_undo_identity(self):
         operation = mock.Mock()

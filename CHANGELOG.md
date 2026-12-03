@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.2
+
+- Make Windows network-drive deletions and annotation cleanup recoverable. Verify a local Recycle Bin copy before removing the network original, and restore from File → Recent File Operations without overwriting an existing file.
+- Skip missing images during previous/next navigation when a workspace row is stale after an external move or rename.
+- Run cross-platform CI in parallel test shards with per-file timeouts, and reuse successful CI for the tagged commit when building release assets.
+
 ## 3.0.1
 
 - Prepare large PNG previews in a cancellable background worker and reuse bounded, lossless disk previews across sessions. Separate temporary decode memory from preview cache memory, prioritize foreground navigation, and invalidate previews by source content without modifying images or annotations.

@@ -106,10 +106,15 @@ class FileOperationResult:
 
 
 def move_to_recycle_bin(path):
+    """Remove a file while retaining the identity needed to recover it."""
     path = os.path.abspath(os.fspath(path))
     if not os.path.lexists(path):
         return
     if platform.system() == "Windows":
+        from labelimg.platform.trash import is_network_path, move_to_network_trash
+
+        if is_network_path(path):
+            return TrashIdentity("windows-network", move_to_network_trash(path), path)
         return _windows_move_to_recycle_bin(path)
     if not qt_trash_available():
         raise FileOperationError(
@@ -188,6 +193,10 @@ class SystemTrashAdapter:
     def exists(self, identity):
         if not identity.actionable:
             return False
+        if identity.backend == "windows-network":
+            from labelimg.platform.trash import network_trash_exists
+
+            return network_trash_exists(identity.token)
         if identity.backend in ("qt", "path"):
             return bool(
                 identity.token
@@ -208,14 +217,16 @@ class SystemTrashAdapter:
             )
         )
         try:
-            if platform.system() == "Windows":
-                from labelimg.platform.trash import probe_recycle_support
-                for path in paths:
+            windows = platform.system() == "Windows"
+            if windows:
+                from labelimg.platform.trash import (
+                    is_network_path,
+                    probe_recycle_support,
+                )
+            for directory, path in {os.path.dirname(path): path for path in paths}.items():
+                if windows and not is_network_path(directory):
                     probe_recycle_support(path)
-                return
-            for directory in dict.fromkeys(
-                os.path.dirname(path) for path in paths
-            ):
+                    continue
                 descriptor, probe = tempfile.mkstemp(
                     prefix=".labelimg-trash-probe-",
                     dir=directory,
@@ -230,7 +241,7 @@ class SystemTrashAdapter:
                         or not self.exists(identity)
                     ):
                         raise FileOperationError(
-                            "The system trash did not return a restorable "
+                            "File removal did not return a restorable "
                             "identity for the probe."
                         )
                     self.restore(identity, probe)
@@ -239,7 +250,7 @@ class SystemTrashAdapter:
                         os.remove(probe)
         except Exception as error:
             raise FileOperationError(
-                "Recycle Bin preflight failed before any file was changed: %s"
+                "File recovery preflight failed before any file was changed: %s"
                 % error
             ) from error
 
@@ -249,6 +260,11 @@ class SystemTrashAdapter:
             raise FileOperationError(
                 "Recovery destination already exists: %s" % destination
             )
+        if identity.backend == "windows-network":
+            from labelimg.platform.trash import restore_network_trash
+
+            restore_network_trash(identity.token, destination)
+            return
         if identity.backend in ("qt", "path"):
             source = os.fspath(identity.token)
             if not os.path.lexists(source):

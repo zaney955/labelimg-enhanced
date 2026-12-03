@@ -363,7 +363,7 @@ Recovery always performs whole-entry preflight. It never overwrites, invents suf
 
 ### Windows trash adapter
 
-Use `IFileOperation` with `FOFX_RECYCLEONDELETE`, undo-record flags, and an item progress sink. `PostDeleteItem` returns `psiNewlyCreated`, the `IShellItem` representing the item in the Recycle Bin. The callback immediately copies its absolute PIDL bytes with `SHGetIDListFromObject`; it never retains the callback-owned COM pointer. Reconstruct an `IShellItem` from that PIDL when checking availability or using `IFileOperation.MoveItem` to restore it to the original parent/name after collision preflight.
+For local Windows locations, use `IFileOperation` with `FOFX_RECYCLEONDELETE`, undo-record flags, and an item progress sink. `PostDeleteItem` returns `psiNewlyCreated`, the `IShellItem` representing the item in the Recycle Bin. The callback immediately copies its absolute PIDL bytes with `SHGetIDListFromObject`; it never retains the callback-owned COM pointer. Reconstruct an `IShellItem` from that PIDL when checking availability or using `IFileOperation.MoveItem` to restore it to the original parent/name after collision preflight.
 
 The Windows adapter uses the `comtypes` dependency declared in [pyproject.toml](../../pyproject.toml). Do not parse private `$I`/`$R` files or guess by filename and deletion time.
 
@@ -373,8 +373,17 @@ Authoritative platform references:
 - [IFileOperation operation flags](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags)
 - [SHGetIDListFromObject](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shgetidlistfromobject)
 - [comtypes package](https://pypi.org/project/comtypes/)
+- [GetDriveTypeW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew)
+- [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+- [SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)
 
-Before touching user data, Windows recycles and restores a same-directory probe of the same logical size. If the volume returns no newly created recycle item, or the PIDL cannot be reconstructed and restored, the adapter blocks the operation. It must not create an actionable recovery entry and no permanent-delete fallback is invoked by LabelImg.
+Before removing user data from a local Windows location, the adapter recycles and restores a small same-directory probe. A missing or unrestorable PIDL blocks removal.
+
+For Windows mapped drives and UNC shares, the adapter opens the original with an exclusive Windows handle, copies its data into a per-file directory under `%LOCALAPPDATA%\LabelImg\network-recovery`, and flushes the local copy. It sends that copy to the local Windows Recycle Bin using the original filename. It marks the original handle for deletion only after verifying the local Recycle Bin item. Workflows that preflight removal exercise the same copy, recycle, and restore sequence with a temporary file.
+
+In-app recovery restores the Recycle Bin item to its local staging path, copies it to a temporary file beside the original destination on the share, and commits it with a rename that refuses an occupied destination. If the share is unavailable during recovery, the local staged copy remains available for retry. A successful in-app restore cleans up its staging files when possible.
+
+After the session record expires, use Windows Recycle Bin Restore and then move the restored file back to the network path recorded in `original-path.txt`, one directory above the local `files` directory. The Recycle Bin's capacity and retention apply to these copies. A small local path record can remain after a Recycle Bin item is purged.
 
 ### Other platforms
 

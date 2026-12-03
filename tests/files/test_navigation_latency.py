@@ -10,7 +10,9 @@ from unittest.mock import patch
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PyQt5.QtCore import QEvent, QPointF, Qt, QTimer
 from PyQt5.QtGui import QColor, QImage, QMouseEvent, QKeyEvent
+from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
+from labelimg.files.ui.list_widget import FILE_ANNOTATION_STATE_ROLE
 from labelimg.workbench.bootstrap import WorkbenchLaunchOptions, create_workbench
 
 
@@ -50,6 +52,45 @@ class NavigationLatencyTest(unittest.TestCase):
             self.app.processEvents()
             time.sleep(.005)
         self.assertTrue(condition())
+
+    def test_missing_neighbors_do_not_trap_navigation_between_surviving_images(self):
+        self.window.file_list_controls._set_filter('unannotated', 'all', 'all')
+        self.assertTrue(self.window.load_file(self.paths[1]))
+        # A synchronizer can rename/remove files after the directory was read.
+        # Keep two adjacent survivors, with missing rows on both sides.
+        Path(self.paths[0]).unlink()
+        Path(self.paths[3]).unlink()
+        self.window.show()
+        self.window.activateWindow()
+        self.window.canvas.setFocus()
+        self.app.processEvents()
+        QTest.keyClick(self.window.canvas, Qt.Key_D)
+        self.assertEqual(self.window.file_path, self.paths[2])
+        QTest.keyClick(self.window.canvas, Qt.Key_D)
+        self.wait_until(lambda: self.window.file_path == self.paths[4])
+        self.assertFalse(self.window.actions.openNext.isEnabled())
+        QTest.keyClick(self.window.canvas, Qt.Key_A)
+        self.wait_until(lambda: self.window.file_path == self.paths[2])
+        QTest.keyClick(self.window.canvas, Qt.Key_A)
+        self.assertEqual(self.window.file_path, self.paths[1])
+        self.assertFalse(self.window.actions.openPrev.isEnabled())
+        self.assertEqual(self.window.m_img_list, self.paths)
+
+    def test_skip_missing_keeps_filter_and_descending_order(self):
+        self.window.file_list_widget.item(2).setData(
+            FILE_ANNOTATION_STATE_ROLE, 'annotated')
+        controls = self.window.file_list_controls
+        controls._set_filter('unannotated', 'all', 'all')
+        controls._set_descending(True)
+        self.assertTrue(self.window.load_file(self.paths[4]))
+        Path(self.paths[1]).unlink()
+        Path(self.paths[3]).unlink()
+        self.window.open_next_image()
+        self.assertEqual(self.window.file_path, self.paths[0])
+        self.assertFalse(self.window.actions.openNext.isEnabled())
+        self.window.open_prev_image()
+        self.assertEqual(self.window.file_path, self.paths[4])
+        self.assertFalse(self.window.actions.openPrev.isEnabled())
 
     def test_held_d_displays_consecutive_images_before_release_without_backlog(self):
         # Decode is slower than OS auto-repeat: this must throttle navigation,

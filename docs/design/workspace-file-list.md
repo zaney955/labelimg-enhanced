@@ -54,7 +54,7 @@ A category summary below image search states the matching mode and selected labe
 
 `Ctrl+F` focuses the persistent search field and selects its query from anywhere in the workbench. Typing filters live; Enter opens the first result and returns focus to the Canvas; clearing or Escape removes only the search condition. Canvas Fit to Window uses `Ctrl+Alt+0`; `Ctrl+0` resets [interface zoom](ui-scaling.md). Search is available at directory ready state, survives refresh of that directory, and clears on image-directory change or exit.
 
-Filtering never replaces a nonmatching current image or drops hidden selected files. The UI explicitly reports hidden current and selected images. Previous/Next navigate visible images without wrapping; when the current image is hidden, they find the nearest visible image in the requested direction. State-dependent controls become available only when the required index is complete.
+Filtering never replaces a nonmatching current image or drops hidden selected files. The UI explicitly reports hidden current and selected images. Previous/Next navigate visible images without wrapping; when the current image is hidden, they find the nearest visible image in the requested direction. If an external move, rename, or deletion leaves a missing image in the loaded list, navigation skips that stale path in either direction, including when deciding whether Previous/Next is available. This does not remove rows, annotations, or editing history; refreshing the directory reconciles its membership. State-dependent controls become available only when the required index is complete.
 
 ## File selection and appearance
 

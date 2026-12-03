@@ -1,4 +1,4 @@
-"""Windows Recycle Bin operations backed by IFileOperation."""
+"""Recoverable file removal on local and network Windows drives."""
 
 from ctypes import (
     POINTER,
@@ -9,11 +9,17 @@ from ctypes import (
     c_void_p,
     c_wchar_p,
 )
+import ntpath
 import os
-from functools import lru_cache
+import shutil
+import stat
+import tempfile
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
 
 _batch_probes = ContextVar('labelimg_recycle_batch_probes', default=None)
@@ -44,10 +50,174 @@ FOF_WANTNUKEWARNING = 0x4000
 FOFX_RECYCLEONDELETE = 0x00080000
 FOFX_ADDUNDORECORD = 0x20000000
 SIGDN_FILESYSPATH = 0x80058000
+DRIVE_REMOTE = 4
 
 
 class WindowsTrashError(RuntimeError):
     pass
+
+
+def is_network_path(path):
+    """Recognize UNC shares and Windows drive letters mapped to a share."""
+    drive, _tail = ntpath.splitdrive(path)
+    drive = drive.replace("/", "\\")
+    if not drive:
+        return False
+    if drive.casefold().startswith("\\\\?\\unc\\") or (
+        drive.startswith("\\\\") and not drive.startswith(("\\\\?\\", "\\\\.\\"))
+    ):
+        return True
+    from ctypes import windll
+
+    return windll.kernel32.GetDriveTypeW(drive + "\\") == DRIVE_REMOTE
+
+
+@dataclass(frozen=True)
+class NetworkRecycleItem:
+    staged_path: Path
+    pidl: bytes
+
+
+def move_to_network_trash(path):
+    source = Path(path)
+    root = Path(os.environ["LOCALAPPDATA"]) / "LabelImg" / "network-recovery"
+    if is_network_path(os.path.realpath(root)):
+        raise WindowsTrashError("Network recovery requires a local staging directory.")
+    root.mkdir(parents=True, exist_ok=True)
+    entry = Path(tempfile.mkdtemp(dir=root))
+    staged = entry / "files" / source.name
+    pidl = None
+    try:
+        staged.parent.mkdir()
+        (entry / "original-path.txt").write_text(str(source), encoding="utf-8")
+        with _open_network_file_for_removal(source) as stream:
+            source_stat = os.fstat(stream.fileno())
+            if not stat.S_ISREG(source_stat.st_mode) or (
+                source_stat.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise WindowsTrashError("Only regular files can be recycled from a network drive.")
+            with staged.open("xb") as output:
+                shutil.copyfileobj(stream, output)
+                output.flush()
+                os.fsync(output.fileno())
+            if staged.stat().st_size != source_stat.st_size:
+                raise WindowsTrashError("The local copy does not match the network file size.")
+            os.utime(staged, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+            # Only the disposable local copy is passed to the Shell.
+            pidl = _delete_to_recycle_bin_raw(str(staged))
+            if staged.exists() or not recycle_item_exists(pidl):
+                raise WindowsTrashError("The local Recycle Bin copy could not be verified.")
+            current = os.fstat(stream.fileno())
+            if (current.st_size, current.st_mtime_ns) != (
+                source_stat.st_size, source_stat.st_mtime_ns,
+            ):
+                raise WindowsTrashError("The network file changed during recycling.")
+            _mark_network_file_for_deletion(stream)
+        if os.path.lexists(source):
+            raise WindowsTrashError("The network path is still occupied after deletion.")
+    except Exception:
+        if pidl is None:
+            _discard_network_stage(staged)
+        raise
+    return NetworkRecycleItem(staged, pidl)
+
+
+def network_trash_exists(token):
+    return token.staged_path.is_file() or recycle_item_exists(token.pidl)
+
+
+def restore_network_trash(token, destination):
+    staged = token.staged_path
+    if not staged.is_file():
+        restore_recycle_item(token.pidl, str(staged))
+    temporary = None
+    try:
+        with staged.open("rb") as stream, tempfile.NamedTemporaryFile(
+            prefix=".labelimg-restore-", suffix=".tmp",
+            dir=os.path.dirname(destination), delete=False,
+        ) as output:
+            temporary = Path(output.name)
+            shutil.copyfileobj(stream, output)
+            output.flush()
+            os.fsync(output.fileno())
+        shutil.copystat(staged, temporary)
+        # Windows rename refuses to replace a file created since preflight.
+        os.rename(temporary, destination)
+    finally:
+        if temporary is not None:
+            _unlink_network_temp(temporary)
+    _discard_network_stage(staged)
+
+
+def _unlink_network_temp(path):
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _discard_network_stage(staged):
+    try:
+        staged.unlink(missing_ok=True)
+        entry = staged.parent.parent
+        (entry / "original-path.txt").unlink(missing_ok=True)
+        if staged.parent.exists():
+            staged.parent.rmdir()
+        entry.rmdir()
+    except OSError:
+        pass
+
+
+@lru_cache(maxsize=1)
+def _network_file_api():
+    from ctypes import WinDLL
+    from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
+
+    kernel = WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [LPCWSTR, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE]
+    kernel.CreateFileW.restype = HANDLE
+    kernel.CloseHandle.argtypes = [HANDLE]
+    kernel.CloseHandle.restype = BOOL
+    kernel.SetFileInformationByHandle.argtypes = [HANDLE, c_int, LPVOID, DWORD]
+    kernel.SetFileInformationByHandle.restype = BOOL
+    return kernel
+
+
+@contextmanager
+def _open_network_file_for_removal(path):
+    import msvcrt
+    from ctypes import WinError
+
+    kernel = _network_file_api()
+    generic_read, delete = 0x80000000, 0x00010000
+    open_existing, open_reparse_point = 3, 0x00200000
+    handle = kernel.CreateFileW(
+        str(path), generic_read | delete, 0, None,
+        open_existing, open_reparse_point, None,
+    )
+    if handle == c_void_p(-1).value:
+        raise WinError()
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        kernel.CloseHandle(handle)
+        raise
+    with os.fdopen(descriptor, "rb") as stream:
+        yield stream
+
+
+def _mark_network_file_for_deletion(stream):
+    import msvcrt
+    from ctypes import WinError, sizeof
+    from ctypes.wintypes import BOOLEAN
+
+    file_disposition_info = 4
+    delete_on_close = BOOLEAN(True)
+    if not _network_file_api().SetFileInformationByHandle(
+        msvcrt.get_osfhandle(stream.fileno()), file_disposition_info,
+        byref(delete_on_close), sizeof(delete_on_close),
+    ):
+        raise WinError()
 
 
 @lru_cache(maxsize=1)
