@@ -14,6 +14,7 @@ from labelimg.annotations import (
     fingerprint_image,
     fingerprint_path,
 )
+from labelimg.annotations import ensure_annotation_owner
 from labelimg.image_tools.application.crop_annotations import prepare_crop_annotations
 from labelimg.image_tools.application.crop import ImageCropProcessor
 from labelimg.image_tools.application.adjustment import ImageAdjustmentProcessor
@@ -379,6 +380,11 @@ class ImageProcessingSession:
                 )
                 annotation_target = self._workspace.active_document_path(path)
 
+            if annotation_target and os.path.isfile(annotation_target):
+                ensure_annotation_owner(
+                    path, annotation_target, getattr(self._workspace, "save_dir", None),
+                    getattr(self._workspace, "image_dir", None),
+                )
             sources.append(_GeometryPreparationSource(
                 path=path,
                 # Serialization needs labels and identity, not another retained

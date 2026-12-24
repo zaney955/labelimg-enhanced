@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
+import math
 import ntpath
 import os
 import posixpath
@@ -486,9 +487,12 @@ def _validate_record(record):
         if (
             not isinstance(annotation, dict)
             or not isinstance(annotation.get("label"), str)
+            or not annotation["label"].strip()
             or not isinstance(coordinates, dict)
             or not all(
-                isinstance(coordinates.get(field), (int, float))
+                type(coordinates.get(field)) in (int, float)
+                and math.isfinite(coordinates[field])
+                and (field in ("x", "y") or coordinates[field] > 0)
                 for field in ("x", "y", "width", "height")
             )
         ):

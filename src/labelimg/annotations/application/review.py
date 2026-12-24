@@ -3,14 +3,16 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 import os
-import tempfile
 
 from labelimg.annotations.domain.model import (
     AnnotationBox,
+    AnnotationDocumentError,
     AnnotationFormat,
 )
 from labelimg.annotations.infrastructure.document import AnnotationDocument
-from labelimg.annotations.application.workspace import annotation_resources
+from labelimg.annotations.infrastructure.storage import (
+    AnnotationStorageConflict, fingerprint_path, restore_resources, track_publications,
+)
 from labelimg.platform.recovery import (
     RecoveryConflict as FileRecoveryConflict,
     RecoveryError as FileRecoveryError,
@@ -191,6 +193,8 @@ class ReviewStateTransaction:
             target = self._workspace.entry(image_path).path_for(
                 default_format
             )
+        if self._workspace.needs_target_selection(image_path, target):
+            raise AnnotationDocumentError("Unconfirmed review destination: %s" % target)
         annotation_format = AnnotationFormat.from_path(target)
         prior = (document.verified, document.questioned)
         document = replace(
@@ -339,7 +343,7 @@ class ReviewStateTransaction:
             dict.fromkeys(
                 resource
                 for item in prepared
-                for resource in annotation_resources(
+                for resource in self._workspace.resources_for(
                     item.annotation_format, item.target
                 )
             )
@@ -348,17 +352,21 @@ class ReviewStateTransaction:
         try:
             with self._workspace.storage_coordinator.lease(resources):
                 prepared = self._validate_locked_state(prepared)
+                prior = {resource: fingerprint_path(resource) for resource in resources}
                 before = {
                     resource: self._read_resource_bytes(resource)
                     for resource in resources
                 }
-                completed_resources = set()
                 try:
-                    self._write_recovery(
-                        prepared,
-                        completed,
-                        completed_resources,
-                    )
+                    with track_publications() as published:
+                        self._write_recovery(prepared, completed)
+                    changed = [
+                        (path, expected, actual)
+                        for path, expected in published.items()
+                        if (actual := fingerprint_path(path)) != expected
+                    ]
+                    if changed:
+                        raise AnnotationStorageConflict(changed)
                     for item, saved in completed:
                         if self._editing.has_image(
                             item.change.image_path
@@ -370,22 +378,13 @@ class ReviewStateTransaction:
                     self._refresh_dirty_candidates(
                         item.change for item in prepared
                     )
-                except Exception as write_error:
-                    rollback_errors = []
-                    for resource in completed_resources:
-                        try:
-                            self._restore_resource_bytes(
-                                resource, before[resource]
-                            )
-                        except Exception as rollback_error:
-                            rollback_errors.append(
-                                "%s: %s" % (resource, rollback_error)
-                            )
-                    if rollback_errors:
-                        raise FileRecoveryError(
-                            "Review recovery rollback failed: %s"
-                            % "; ".join(rollback_errors)
-                        ) from write_error
+                except Exception:
+                    restore_resources(
+                        ((path, data) for path, data in before.items() if path in published),
+                        prior.items(), only_if=published,
+                    )
+                    for path in published:
+                        self._workspace.refresh_resource(path)
                     raise
         except Exception as error:
             rollback_errors = self._rollback_histories(rewritten)
@@ -455,12 +454,7 @@ class ReviewStateTransaction:
                 errors.append("%s history: %s" % (change.image_path, error))
         return errors
 
-    def _write_recovery(
-        self,
-        prepared,
-        completed,
-        completed_resources,
-    ):
+    def _write_recovery(self, prepared, completed):
         restored = tuple(
             replace(
                 item,
@@ -474,34 +468,17 @@ class ReviewStateTransaction:
         )
         ordinary, create_ml_groups = self._group_by_resource(restored)
         for item in ordinary:
-            completed_resources.update(
-                annotation_resources(
-                    item.annotation_format, item.target
-                )
-            )
             saved = self._workspace.save(
                 item.document,
                 item.annotation_format,
                 annotation_path=item.target,
             )
             completed.append((item, saved))
-            completed_resources.update(
-                path for path, _fingerprint in saved.fingerprints
-            )
         for target, group in create_ml_groups.items():
-            completed_resources.update(
-                annotation_resources(
-                    AnnotationFormat.CREATE_ML, target
-                )
-            )
             saves = self._workspace.save_createml_batch(
                 tuple((1, item.document) for item in group), target
             )
             completed.extend(zip(group, saves))
-            for saved in saves:
-                completed_resources.update(
-                    path for path, _fingerprint in saved.fingerprints
-                )
 
     @staticmethod
     def _group_by_resource(prepared):
@@ -576,21 +553,3 @@ class ReviewStateTransaction:
                 return source.read()
         except FileNotFoundError:
             return None
-
-    @staticmethod
-    def _restore_resource_bytes(path, content):
-        if content is None:
-            if os.path.exists(path):
-                os.remove(path)
-            return
-        directory = os.path.dirname(path) or os.curdir
-        descriptor, staged = tempfile.mkstemp(
-            prefix=".labelimg-review-rollback-", dir=directory
-        )
-        try:
-            with os.fdopen(descriptor, "wb") as output:
-                output.write(content)
-            os.replace(staged, path)
-        finally:
-            if os.path.exists(staged):
-                os.remove(staged)

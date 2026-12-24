@@ -8,10 +8,12 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from labelimg.annotations.application.workspace import AnnotationWorkspace
+from labelimg.annotations.infrastructure.formats.pascal_voc import parse_voc
+from labelimg.annotations.infrastructure.formats.yolo import parse_yolo
 from labelimg.annotations.domain.model import AnnotationDocumentError, YoloClassMappingError
 from labelimg.annotations.infrastructure.formats.create_ml_collection import CreateMLAnnotationCollection
 from labelimg.annotations.infrastructure.formats.yolo_classes import (
-    missing_yolo_classes, resolve_yolo_classes, yolo_dataset_root,
+    is_yolo_class_table, missing_yolo_classes, resolve_yolo_classes, yolo_dataset_root,
 )
 from labelimg.annotations.infrastructure.storage import fingerprint_path
 
@@ -131,17 +133,8 @@ class AnnotationStatisticsCollector:
         content = self._content(target, contents)
         extension = Path(target).suffix.casefold()
         if extension == ".xml":
-            root = ElementTree.fromstring(content)
-            if root.tag != "annotation":
-                raise StatisticsError("invalid")
-            counts = Counter()
-            for item in root.findall("object"):
-                label = item.findtext("name", "")
-                for field in ("xmin", "ymin", "xmax", "ymax"):
-                    if not math.isfinite(float(item.findtext("bndbox/" + field, ""))):
-                        raise StatisticsError("invalid")
-                counts[label] += 1
-            return counts
+            _, shapes = parse_voc(content)
+            return Counter(label for label, _, _ in shapes)
         if extension == ".json":
             if target not in collections:
                 collections[target] = CreateMLAnnotationCollection.read(target, content=content, strict=True)
@@ -151,9 +144,9 @@ class AnnotationStatisticsCollector:
             if sum(counts.values()) != len(shapes) or any(not math.isfinite(value) for _label, points, _difficult in shapes for point in points for value in point):
                 raise StatisticsError("invalid")
             return counts
-        if extension != ".txt" or Path(target).name.casefold() == "classes.txt":
+        if extension != ".txt" or is_yolo_class_table(target):
             raise StatisticsError("invalid")
-        rows = [(number, line.split()) for number, line in enumerate(content.decode("utf-8-sig").splitlines(), 1) if line.strip() and not line.lstrip().startswith("#")]
+        _, rows = parse_yolo(content)
         if not rows:
             return Counter()
         directory = os.path.dirname(target)
@@ -168,10 +161,7 @@ class AnnotationStatisticsCollector:
             mappings[directory] = mapping
         mapping = mappings[directory]
         counts = Counter()
-        for line_number, fields in rows:
-            if len(fields) != 5 or not all(math.isfinite(float(value)) for value in fields[1:]):
-                raise StatisticsError("invalid")
-            index = int(fields[0])
+        for line_number, index, *_ in rows:
             if not mapping.names:
                 raise missing_yolo_classes(target, mapping.resources, line_number=line_number)
             if not 0 <= index < len(mapping.names):

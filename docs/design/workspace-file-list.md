@@ -14,6 +14,12 @@ Separate image and annotation roots preserve relative subdirectories, with conve
 
 ### Annotation save targets
 
+Review commands resolve pending destinations through the same save dialogs as manual saving. For a batch, all requested choices must be collected before applying any of them. Canceling keeps the former targets, review state, unsaved edits and history. Label replacement refuses an unconfirmed target.
+
+Document loading parses one snapshot of each annotation and its YOLO mapping dependencies. The editor uses those exact fingerprints as its saved baseline. A change during parsing stops the load. A change after parsing is checked against that baseline on save.
+
+Pascal VOC requires a complete valid document, including a nonblank category, finite coordinates and a valid difficult flag for every object. Missing difficult defaults to zero. A failure identifies the object and field. XML formatting preserves category whitespace. YOLO uses zero-based edges and preserves fractional pixels. Centers, widths and heights must be finite and normalized, with positive dimensions and in-image edges subject to six-decimal rounding. A width or height that rounds to zero on export blocks the write.
+
 Manual saving and automatic saving use the same current annotation target, shown below the annotation-directory control with the full path on hover and in accessibility text. Editing a category, drawing another box, and introducing a new category do not change that target. Loading an existing document selects its actual format, including YOLO or CreateML when there is no XML. A new document uses the currently selected format. Explicitly changing format writes a separate document with the chosen extension and retains the previous format's file. Replacing an existing destination requires explicit selection in the save dialog; automatic saving pauses for that choice. Save As binds subsequent saves to the chosen path; a failed write keeps the original file intact and retains the requested destination for retry. Local and close-time batch saves temporarily release file-system watches to allow atomic file replacement on Windows, then restore watching even if the save fails; resource fingerprints still guard against external conflicts.
 
 For the following examples, `a.ext` means `a.xml` (Pascal VOC), `a.txt` (YOLO), or `a.json` (CreateML).
@@ -85,7 +91,9 @@ File-row height is the greater of 32 logical pixels or the font height plus ten 
 | --- | --- |
 | Annotation presence | Hollow bounding box for one or more boxes; empty for no boxes |
 | Review | Empty for unreviewed, amber circled question for questioned, green circled check for verified; full names on hover |
-| Persistence | The rightmost slot shows the highest active severity: degraded, conflict, ambiguous document choice, dirty (blue dot); tooltip lists all conditions. A successful save clears dirty immediately, without a minimum display time. |
+| Persistence | The rightmost slot shows the highest active severity: degraded, conflict, invalid annotation, ambiguous document choice, dirty (blue dot); tooltip lists all conditions. A successful save clears dirty immediately, without a minimum display time. |
+
+Invalid annotations and unresolved YOLO class IDs have a warning in the persistence slot. They are excluded from the unannotated filter. The annotation and warning tooltips identify the problem, including when a long filename extends beyond the viewport.
 
 Annotation presence and review are independent: state selection and filters never infer one from the other. Persistence alerts do not modify filename text.
 
@@ -104,6 +112,8 @@ Associated resources include every existing Pascal VOC, YOLO, and CreateML resou
 Missing annotation resources do not exclude available files. Annotation-only copying with no resources leaves the clipboard unchanged. Any unavailable selected image blocks the entire transfer without replacing the clipboard.
 
 ## File operations
+
+The reserved names `classes.txt` and `predefined_classes.txt` cannot be per-image YOLO targets. Copying a YOLO annotation still includes the mapping it needs. Single-image operations on XML or TXT check for other potential owners, including different image extensions and legacy flat paths shared across subdirectories. An ambiguous destination blocks the write, rename or clipboard transfer. Delete and clear skip the affected image and report the paths before moving any of its resources.
 
 Deleting the current image chooses the first surviving next image from the operation's original visible sequence, falling back to the nearest surviving previous visible image. It never navigates into a filtered-out row. Deleting other images preserves the current image. While the chosen replacement decodes, navigation is disabled and annotation-directory refreshes do not choose another image from a transient empty session. Deleting every visible image clears the Canvas if no visible replacement remains.
 

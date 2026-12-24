@@ -477,6 +477,18 @@ class FileListSelectionTest(unittest.TestCase):
                 for x in range(rect.left(), rect.right() + 1)
             ))
 
+    def test_invalid_annotation_tooltip_tracks_visible_slot_on_a_long_row(self):
+        view = self.window.file_list_widget
+        item = view.item(1)
+        item.setData(FILE_PERSISTENCE_FLAGS_ROLE, ("invalid",))
+        item.setData(FILE_ANNOTATION_STATE_ROLE, "invalid")
+        row = view.visualItemRect(item)
+        row.setRight(view.viewport().width() - 1)
+        point = FileListItemDelegate.row_layout(row)["alert"].center()
+        row.setRight(row.right() + 300)
+        with patch.object(view, "visualItemRect", return_value=row):
+            self.assertIn("标注文件无效", view.tooltip_at(point))
+
     def test_status_region_tooltips_are_independent(self):
         item = self.window.file_list_widget.item(1)
         item.setData(FILE_ANNOTATION_STATE_ROLE, "annotated")

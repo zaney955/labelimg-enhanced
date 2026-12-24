@@ -148,6 +148,67 @@ class LabelReplacementTest(unittest.TestCase):
             self.transaction.apply(plan)
         self.assertEqual(self.labels(path), ('apple',))
 
+    def test_rollback_preserves_concurrent_changes_before_and_after_publication(self):
+        for changed in (0, 1):
+            with self.subTest(changed=changed):
+                paths = tuple(self.image(f"{changed}-{i}.png") for i in range(2))
+                targets = [Path(self.document(p).annotation_path) for p in paths]
+                before = [p.read_bytes() for p in targets]
+                plan = self.preview(paths)
+                save = self.workspace.save
+
+                def interfere(document, *args, **kwargs):
+                    if document.image_path == paths[1] and changed == 0:
+                        raise OSError("second write refused")
+                    result = save(document, *args, **kwargs)
+                    targets[changed].write_bytes(before[changed].replace(b"apple", b"external"))
+                    return result
+
+                with patch.object(self.workspace, "save", side_effect=interfere):
+                    with self.assertRaises((OSError, AnnotationStorageConflict, RecoveryConflict)):
+                        self.transaction.apply(plan)
+                self.assertIn(b"external", targets[changed].read_bytes())
+                self.assertEqual(targets[1-changed].read_bytes(), before[1-changed])
+
+    def test_external_change_to_shared_mapping_survives_rollback(self):
+        path = self.image("mapping.png")
+        target = Path(self.document(path, annotation_format=AnnotationFormat.YOLO).annotation_path)
+        before = target.read_bytes()
+        plan = self.preview((path,))
+        classes = self.root / "classes.txt"
+        original = classes.read_bytes()
+        save = self.workspace.save
+
+        def change_table(*args, **kwargs):
+            result = save(*args, **kwargs)
+            classes.write_bytes(b"external")
+            return result
+
+        with patch.object(self.workspace, "save", side_effect=change_table):
+            with self.assertRaises(AnnotationStorageConflict):
+                self.transaction.apply(plan)
+        self.assertEqual(classes.read_bytes(), b"external")
+        self.assertEqual(target.read_bytes(), before)
+        self.assertIn(original, [p.read_bytes() for p in self.root.glob(".labelimg-relabel-*")])
+
+    def test_shared_json_is_rechecked_after_physical_publication(self):
+        path = self.image("record.png")
+        target = Path(self.document(path, annotation_format=AnnotationFormat.CREATE_ML).annotation_path)
+        original = target.read_bytes()
+        plan = self.preview((path,))
+        save = self.workspace.save_createml_batch
+
+        def change_collection(*args, **kwargs):
+            save(*args, **kwargs)
+            target.write_bytes(original.replace(b"apple", b"external"))
+            raise OSError("failure after publication")
+
+        with patch.object(self.workspace, "save_createml_batch", side_effect=change_collection):
+            with self.assertRaises(AnnotationStorageConflict):
+                self.transaction.apply(plan)
+        self.assertIn(b"external", target.read_bytes())
+        self.assertIn(original, [p.read_bytes() for p in self.root.glob(".labelimg-relabel-*")])
+
     def test_second_write_failure_rolls_back_disk_and_keeps_dirty_history(self):
         paths = (self.image('first.png'), self.image('second.png'))
         saved = tuple(self.document(path) for path in paths)
@@ -359,7 +420,7 @@ class LabelReplacementTest(unittest.TestCase):
             return replace_file(source, destination)
 
         with patch('labelimg.annotations.application.label_replace.os.replace', side_effect=fail_once), patch(
-            'labelimg.annotations.application.label_replace.time.sleep',
+            'labelimg.annotations.infrastructure.storage.time.sleep',
         ) as sleep:
             self.transaction._restore(((str(target), b'original'),))
 

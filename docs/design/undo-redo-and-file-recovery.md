@@ -417,6 +417,8 @@ Use `QFile.moveToTrash` only when it succeeds. A nonempty returned trash path is
 - migrate current image, selection, history, active document, dirty state, and pending save identities;
 - a successful inverse rename remains a new filesystem state, not byte rollback.
 
+The last successful output write commits a rename. Removing the old backups happens afterwards. A cleanup error logs the retained backup path and leaves the new files intact. If rollback cannot recover an original, it retains the displaced output for manual recovery.
+
 ### Batch review
 
 - every current review field must still equal the operation result;
@@ -427,8 +429,8 @@ Use `QFile.moveToTrash` only when it succeeds. A nonempty returned trash path is
 - rebase affected annotation histories after success;
 - preserve each image's selected active target and format; never force a Pascal VOC conversion;
 - capture rollback bytes and verify current review fields while holding every affected resource lease;
-- mark every attempted resource rollback-eligible before invoking its writer, so a commit followed by fingerprint or derived-index failure is still restored;
-- roll back only resources attempted by the failed leased operation, so an external change made before lease acquisition is never overwritten;
+- record actual writes and removals at publication time, including a commit followed by a bookkeeping failure
+- compare each destination with the published fingerprint before restoring it. Keep concurrent writes intact and report paths to retained original bytes. Label replacement uses the same safeguards for individual files, shared class tables and CreateML collections
 - treat a missing empty Pascal VOC target as the valid empty-unreviewed operation result, allowing recovery to recreate a prior review-only document.
 
 ## Retention

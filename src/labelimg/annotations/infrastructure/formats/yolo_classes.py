@@ -16,6 +16,10 @@ from labelimg.annotations.domain.model import (
 ENCODE_METHOD = "utf-8"
 
 
+def is_yolo_class_table(path):
+    return Path(path).name.casefold() in {"classes.txt", "predefined_classes.txt"}
+
+
 def decode_yolo_classes(content):
     """Decode UTF-8 classes, including files written by legacy locale I/O."""
     if isinstance(content, str):

@@ -684,13 +684,13 @@ class AnnotationWorkspaceTest(unittest.TestCase):
                         {
                             "image": "first.png",
                             "annotations": [
-                                {"label": "cat", "coordinates": {}}
+                                {"label": "cat", "coordinates": {"x": 5, "y": 5, "width": 4, "height": 4}}
                             ],
                         },
                         {
                             "image": "second.png",
                             "annotations": [
-                                {"label": "dog", "coordinates": {}}
+                                {"label": "dog", "coordinates": {"x": 5, "y": 5, "width": 4, "height": 4}}
                             ],
                         },
                     ],

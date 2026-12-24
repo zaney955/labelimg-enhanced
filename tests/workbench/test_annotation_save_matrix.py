@@ -539,6 +539,89 @@ class AnnotationSaveMatrixTest(unittest.TestCase):
         self.assert_labels(target, image_path, ["old", "new"])
         self.assertFalse(self.window.dirty)
 
+    def test_broken_voc_is_not_an_empty_image_or_an_autosave_source(self):
+        image, directory = self.nested_fixture()
+        self.open_workspace(image)
+        broken = image.with_name("broken.png")
+        self.assertTrue(self.image.save(str(broken)))
+        target = broken.with_suffix(".xml")
+        self.write_document(target, AnnotationFormat.PASCAL_VOC, broken, ("cat", "dog", "bird"))
+        content = target.read_bytes()
+        start = content.index(b"<xmin>", content.index(b"<name>dog</name>")) + len(b"<xmin>")
+        content = content[:start] + b"?" + content[start:]
+        target.write_bytes(content)
+        self.window.annotation_workspace.scan(directory)
+        state, _, alerts = self.window.file_workspace_state(str(broken))
+        self.assertEqual(state, "invalid")
+        self.assertIn("invalid", alerts)
+        with patch.object(self.window, "error_message") as error:
+            self.assertFalse(self.window.load_file(str(broken)))
+        self.assertIn("object 2", str(error.call_args))
+        self.assertEqual(self.window.file_path, str(image))
+        self.add_box()
+        self.save("autosave")
+        self.assertEqual(target.read_bytes(), content)
+
+    def test_edit_history_uses_the_document_version_even_if_disk_changes_before_projection(self):
+        image, _ = self.nested_fixture()
+        target = image.with_suffix(".xml")
+        self.write_document(target, AnnotationFormat.PASCAL_VOC, image)
+        self.window = create_workbench(WorkbenchLaunchOptions(class_file=str(self.classes)))
+        load = self.window.load_annotation_document
+        external = target.read_bytes().replace(b"old", b"external")
+
+        def change_before_projection(document):
+            target.write_bytes(external)
+            return load(document)
+
+        with patch.object(self.window, "load_annotation_document", side_effect=change_before_projection):
+            self.assertTrue(self.window.load_file(str(image)))
+        self.window.auto_saving.setChecked(False)
+        self.add_box()
+        with patch.object(self.window, "_handle_annotation_storage_conflict") as conflict:
+            self.window.save_file()
+        conflict.assert_called_once()
+        self.assertTrue(self.window.dirty)
+        self.assertEqual(target.read_bytes(), external)
+
+    def test_review_cannot_overwrite_another_format_without_confirmation(self):
+        image, directory = self.nested_fixture()
+        original = image.with_suffix(".xml")
+        destination = image.with_suffix(".txt")
+        self.write_document(original, AnnotationFormat.PASCAL_VOC, image)
+        self.write_document(destination, AnnotationFormat.YOLO, image, labels=("other",))
+        before = {p: p.read_bytes() for p in (original, destination)}
+        with patch("labelimg.workbench.main_window.QInputDialog.getItem",
+                   side_effect=lambda *a: (next(x for x in a[3] if str(original) in x), True)):
+            self.open_workspace(image, directory, directory)
+        self.window.set_annotation_format(AnnotationFormat.YOLO)
+        self.add_box()
+        view = self.window.annotation_editing.view
+        with patch.object(self.window, "save_file_dialog", return_value="") as prompt:
+            self.window.review_control.actions["verified"].trigger()
+        prompt.assert_called_once()
+        self.assertEqual(self.window.annotation_editing.view, view)
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+        self.assertFalse(self.window.review_control.actions["verified"].isChecked())
+
+    def test_review_requires_explicit_standalone_target_and_uses_chosen_path(self):
+        image, _directory = self.nested_fixture()
+        annotations = self.root / "annotations"
+        annotations.mkdir()
+        self.open_workspace(image, save_root=annotations)
+        self.add_box()
+        chosen = annotations / "nested" / "other.xml"
+        with patch.object(self.window, "save_file_dialog", return_value=""):
+            self.window.set_current_review_state("verified")
+        self.assertFalse(self.annotation_files())
+        self.assertTrue(self.window.annotation_editing.view.dirty)
+        with patch.object(self.window, "save_file_dialog", return_value=str(chosen)):
+            self.window.set_current_review_state("verified")
+        self.assertEqual(self.annotation_files(), {chosen})
+        self.assertEqual(self.window.annotation_editing.view.current_target, str(chosen))
+        self.assertTrue(AnnotationDocument.load(str(chosen), str(image), self.image).verified)
+        self.assertFalse(self.window.annotation_editing.view.dirty)
+
     def test_batch_save_cannot_bypass_standalone_destination_selection(self):
         image_path, _directory = self.nested_fixture()
         annotations = self.root / "annotations"

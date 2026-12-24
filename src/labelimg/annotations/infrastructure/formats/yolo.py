@@ -2,14 +2,42 @@
 # -*- coding: utf8 -*-
 import os
 
+from labelimg.annotations.domain.model import YoloClassMappingError
+from labelimg.annotations.infrastructure.formats.yolo_classes import (
+    decode_yolo_classes, is_yolo_class_table, missing_yolo_classes, read_class_content, resolve_yolo_classes,
+)
+
 TXT_EXT = '.txt'
 ENCODE_METHOD = "utf-8"
 
 
-from labelimg.annotations.domain.model import YoloClassMappingError
-from labelimg.annotations.infrastructure.formats.yolo_classes import (
-    decode_yolo_classes, missing_yolo_classes, read_class_content, resolve_yolo_classes,
-)
+def parse_yolo(content):
+    """Return review and numbered detection rows, independent of the class map."""
+    rows = []
+    review = None
+    for number, line in enumerate(content.decode("utf-8-sig").splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            if line.casefold().startswith("# labelimg-review:"):
+                review = line.partition(":")[2].strip().casefold()
+            continue
+        try:
+            raw_id, *values = line.split()
+            index = int(raw_id)
+            x, y, w, h = map(float, values)
+            # Permit the half-unit errors of six-decimal YOLO serialization.
+            if (index < 0 or not 0 <= x <= 1 or not 0 <= y <= 1
+                    or not 0 < w <= 1 or not 0 < h <= 1
+                    or w / 2 > min(x, 1 - x) + 1e-6
+                    or h / 2 > min(y, 1 - y) + 1e-6):
+                raise ValueError("invalid detection")
+        except ValueError as error:
+            raise ValueError(f"Invalid YOLO annotation at line {number}") from error
+        rows.append((number, index, x, y, w, h))
+    return review, rows
+
 
 class YOLOWriter:
 
@@ -43,7 +71,11 @@ class YOLOWriter:
         w = float((x_max - x_min)) / self.img_size[1]
         h = float((y_max - y_min)) / self.img_size[0]
 
-        # PR387
+        if (not 0 <= x_min < x_max <= self.img_size[1]
+                or not 0 <= y_min < y_max <= self.img_size[0]
+                or round(w, 6) <= 0 or round(h, 6) <= 0):
+            raise ValueError("Invalid YOLO box after coordinate conversion")
+
         box_name = box['name']
         if box_name not in class_list:
             class_list.append(box_name)
@@ -68,6 +100,9 @@ class YOLOWriter:
                 "classes.txt",
             )
 
+        if is_yolo_class_table(target_file):
+            raise ValueError("A YOLO class table cannot be used as an annotation")
+        lines = [self.bnd_box_to_yolo_line(box, class_list) for box in self.box_list]
         with open(
             target_file,
             'w',
@@ -84,18 +119,9 @@ class YOLOWriter:
             )
             out_file.write("# labelimg-review: %s\n" % review_state)
 
-            for box in self.box_list:
-                class_index, x_center, y_center, w, h = (
-                    self.bnd_box_to_yolo_line(box, class_list)
-                )
-                # print (classIndex, x_center, y_center, w, h)
-                out_file.write(
-                    "%d %.6f %.6f %.6f %.6f\n"
-                    % (class_index, x_center, y_center, w, h)
-                )
+            for row in lines:
+                out_file.write("%d %.6f %.6f %.6f %.6f\n" % row)
 
-            # print (classList)
-            # print (out_class_file)
             for c in class_list:
                 out_class_file.write(c+'\n')
 
@@ -103,7 +129,7 @@ class YOLOWriter:
 
 class YoloReader:
 
-    def __init__(self, file_path, image, class_list_path=None, *, class_mapping=None):
+    def __init__(self, file_path, image, class_list_path=None, *, class_mapping=None, content=None):
         # shapes type:
         # [label, [(x1,y1), (x2,y2), (x3,y3), (x4,y4)], difficult]
         self.shapes = []
@@ -123,8 +149,8 @@ class YoloReader:
             self.classes = list(resolved.names)
             self._class_mapping_paths = resolved.resources
         else:
-            content = read_class_content(self.class_list_path)
-            self.classes = decode_yolo_classes(content) if content is not None else []
+            table = read_class_content(self.class_list_path)
+            self.classes = decode_yolo_classes(table) if table is not None else []
             self._class_mapping_paths = (self.class_list_path,)
 
         # print (self.classes)
@@ -136,10 +162,15 @@ class YoloReader:
 
         self.verified = False
         self.questioned = False
-        # try:
-        self.parse_yolo_format()
-        # except:
-        #     pass
+        if content is None:
+            with open(file_path, "rb") as source:
+                content = source.read()
+        review, rows = parse_yolo(content)
+        self.verified = review == "verified"
+        self.questioned = review == "questioned"
+        for number, index, x, y, width, height in rows:
+            shape = self.yolo_line_to_shape(index, x, y, width, height, line_number=number)
+            self.add_shape(*shape, False)
 
     def get_shapes(self):
         return self.shapes
@@ -168,30 +199,18 @@ class YoloReader:
         y_min = max(float(y_center) - float(h) / 2, 0)
         y_max = min(float(y_center) + float(h) / 2, 1)
 
-        x_min = round(self.img_size[1] * x_min)
-        x_max = round(self.img_size[1] * x_max)
-        y_min = round(self.img_size[0] * y_min)
-        y_max = round(self.img_size[0] * y_max)
+        # Snap only serialization noise around integral pixels. Keep real
+        # subpixel coordinates when reviewing or relabeling existing boxes.
+        def pixels(low, high, size):
+            values = low * size, high * size
+            # Center error plus half the width error at six decimals.
+            tolerance = size * (0.5e-6 + 0.25e-6) + 1e-10
+            snapped = tuple(round(v) if abs(round(v) - v) <= tolerance else v for v in values)
+            return snapped if snapped[0] < snapped[1] else values
 
+        x_min, x_max = pixels(x_min, x_max, self.img_size[1])
+        y_min, y_max = pixels(y_min, y_max, self.img_size[0])
+
+        if x_max <= x_min or y_max <= y_min:
+            raise ValueError(f"Degenerate YOLO box at line {line_number}")
         return label, x_min, y_min, x_max, y_max
-
-    def parse_yolo_format(self):
-        with open(self.file_path, 'r', encoding=ENCODE_METHOD) as bnd_box_file:
-            for line_number, bndBox in enumerate(bnd_box_file, 1):
-                line = bndBox.strip()
-                if not line:
-                    continue
-                if line.startswith("# labelimg-review:"):
-                    state = line.partition(":")[2].strip().casefold()
-                    self.verified = state == "verified"
-                    self.questioned = state == "questioned"
-                    continue
-                if line.startswith("#"):
-                    continue
-                class_index, x_center, y_center, w, h = line.split()
-                label, x_min, y_min, x_max, y_max = self.yolo_line_to_shape(
-                    class_index, x_center, y_center, w, h, line_number=line_number
-                )
-
-                # Caveat: difficult flag is discarded when saved as yolo format.
-                self.add_shape(label, x_min, y_min, x_max, y_max, False)

@@ -1519,8 +1519,10 @@ class FileListWidget(QListView):
         delegate = self.itemDelegate()
         if not isinstance(delegate, FileListItemDelegate):
             return item.toolTip()
-        layout = delegate.row_layout(self.visualItemRect(item))
+        layout = delegate.row_layout(delegate.visible_row_rect(self.visualItemRect(item), self))
         if layout["annotation"].contains(point):
+            if item.data(FILE_ANNOTATION_STATE_ROLE) == "invalid":
+                return tr("state.invalidAnnotation")
             return tr(
                 "state.annotated"
                 if item.data(FILE_ANNOTATION_STATE_ROLE) == "annotated"
@@ -1539,6 +1541,7 @@ class FileListWidget(QListView):
                 "conflict": "state.conflict",
                 "ambiguous": "state.ambiguous",
                 "degraded": "state.degraded",
+                "invalid": "state.invalidAnnotation",
             }
             return "\n".join(
                 tr(labels[flag])
@@ -1748,7 +1751,7 @@ class FileListItemDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         paint_option = QStyleOptionViewItem(option)
         self.initStyleOption(paint_option, index)
-        row_rect = self._row_rect(option)
+        row_rect = self.visible_row_rect(option.rect, option.widget)
         selected = (
             bool(option.state & QStyle.State_Selected)
             or bool(index.data(PRESERVED_SELECTION_APPEARANCE_ROLE))
@@ -1845,19 +1848,12 @@ class FileListItemDelegate(QStyledItemDelegate):
         painter.restore()
 
     @staticmethod
-    def _row_rect(option):
-        row_rect = QRect(option.rect)
-        if option.widget is not None and hasattr(
-            option.widget,
-            "viewport",
-        ):
-            row_rect.setRight(
-                min(
-                    row_rect.right(),
-                    option.widget.viewport().width() - 1,
-                )
-            )
-        return row_rect
+    def visible_row_rect(rect, widget):
+        """Keep painted indicators and their hover regions aligned on long paths."""
+        row = QRect(rect)
+        if hasattr(widget, "viewport"):
+            row.setRight(min(row.right(), widget.viewport().width() - 1))
+        return row
 
     @classmethod
     def row_layout(cls, row_rect):
@@ -1912,7 +1908,7 @@ class FileListItemDelegate(QStyledItemDelegate):
     @classmethod
     def highest_alert(cls, flags):
         flags = set(flags)
-        for flag in ("degraded", "conflict", "ambiguous", "dirty"):
+        for flag in ("degraded", "conflict", "invalid", "ambiguous", "dirty"):
             if flag in flags:
                 return flag
         return None
@@ -1946,7 +1942,7 @@ class FileListItemDelegate(QStyledItemDelegate):
         alert = cls.highest_alert(flags)
         if alert is None:
             return
-        name = "status-warning" if alert == "degraded" else "status-" + alert
+        name = "status-warning" if alert in ("degraded", "invalid") else "status-" + alert
         paint_icon(painter, column, name, size=16)
 
 

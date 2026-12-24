@@ -736,9 +736,11 @@ class FileActionsMixin(ProgressiveImageActions):
                         return False
                     if self.dirty:
                         return False
-            selection = self.file_operations.associated_annotation_resources(
-                image_paths
-            )
+            try:
+                selection = self.file_operations.associated_annotation_resources(image_paths)
+            except FileOperationError as error:
+                self.show_file_operation_failures(tr('status.noLabelFilesToCopy'), [(image_paths[0], error)])
+                return False
             resources = selection.resources
             images_without_resources = selection.images_without_resources
 

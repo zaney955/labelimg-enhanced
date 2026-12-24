@@ -3,6 +3,8 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
+from pathlib import Path
 from xml.etree import ElementTree
 
 from PyQt5.QtGui import QColor, QImage
@@ -11,6 +13,7 @@ from labelimg.annotations.application.workspace import AnnotationWorkspace
 from labelimg.files.application.transaction import FileOperationTransaction
 from labelimg.files.application.operations import (
     AnnotationFileService,
+    FileOperationError,
     SynchronizedRenamer,
 )
 
@@ -231,6 +234,84 @@ class FileOperationsTest(unittest.TestCase):
         for path in expected:
             self.assertFalse(os.path.exists(path))
 
+    def test_cleanup_failure_after_rename_does_not_destroy_committed_xml(self):
+        root = Path(self.images)
+        mapping = {root / f"{n}.jpg": root / f"new-{n}.jpg" for n in ("a", "b")}
+        for path in mapping:
+            save_image(str(path), "white")
+            write_xml(str(path.with_suffix(".xml")), str(path))
+        remove = os.remove
+
+        def busy(path):
+            if ".b.xml.labelimg-rename-" in str(path):
+                raise PermissionError("test busy")
+            remove(path)
+
+        with patch("os.remove", side_effect=busy), self.assertLogs(level="WARNING"):
+            SynchronizedRenamer().rename(mapping)
+        for target in mapping.values():
+            self.assertTrue(target.is_file())
+            self.assertEqual(ElementTree.parse(target.with_suffix(".xml")).findtext("filename"), target.name)
+
+    def test_rename_preserves_rewritten_xml_if_rollback_backup_disappears(self):
+        target = Path(self.annotations) / "new.xml"
+        target.write_bytes(b"rewritten")
+        original = str(target.with_name("old.xml"))
+        failures = SynchronizedRenamer._rollback(
+            {original: original + ".missing"}, [str(target)], {},
+        )
+        self.assertTrue(failures)
+        self.assertIn(b"rewritten", [path.read_bytes() for path in target.parent.iterdir()])
+
+    def test_rename_and_clear_never_take_class_tables(self):
+        root = Path(self.images)
+        classes = root / "classes.txt"
+        classes.write_text("cat")
+        source = root / "classes.jpg"
+        save_image(str(source), "white")
+        AnnotationFileService(trash=self.trash).clear_annotations([source])
+        self.assertTrue(classes.is_file())
+        SynchronizedRenamer().rename({source: root / "first.jpg"})
+        self.assertEqual(classes.read_text(), "cat")
+        self.assertFalse((root / "first.txt").exists())
+
+    def test_delete_ambiguous_stem_leaves_both_images_and_xml_intact(self):
+        root = Path(self.images)
+        for name in ("sample.png", "sample.jpg"):
+            save_image(str(root / name), "white")
+        write_xml(str(root / "sample.xml"), str(root / "sample.png"))
+        result = AnnotationFileService(trash=self.trash).delete_images([root / "sample.jpg"])
+        self.assertTrue(result.failed_images)
+        self.assertFalse(self.trash.paths)
+
+    def test_legacy_flat_conflict_blocks_copy_clear_and_rename_before_any_changes(self):
+        root, labels = Path(self.images), Path(self.annotations)
+        first, second = root / "train/a.jpg", root / "val/a.png"
+        for path in (first, second):
+            path.parent.mkdir()
+            save_image(str(path), "white")
+        local = first.with_suffix(".xml")
+        write_xml(str(local), str(first))
+        flat = labels / "a.xml"
+        write_xml(str(flat), str(second))
+        service = AnnotationFileService(save_dir=labels, image_dir=root, trash=self.trash)
+        with self.assertRaisesRegex(FileOperationError, "a.png"):
+            service.associated_annotation_resources([first])
+        self.assertTrue(service.clear_annotations([first]).failed_images)
+        with self.assertRaisesRegex(FileOperationError, "a.png"):
+            SynchronizedRenamer(save_dir=labels, image_dir=root).rename({first: first.with_name("b.jpg")})
+        self.assertFalse(self.trash.paths)
+        self.assertTrue(all(path.exists() for path in (first, second, flat, local)))
+
+    def test_renaming_an_annotation_to_a_class_table_is_rejected(self):
+        image = Path(self.images) / "a.jpg"
+        save_image(str(image), "white")
+        image.with_suffix(".txt").write_text("0 .5 .5 .1 .1")
+        with self.assertRaises(FileOperationError):
+            SynchronizedRenamer().rename({image: image.with_name("predefined_classes.jpg")})
+        self.assertTrue(image.exists())
+        self.assertTrue(image.with_suffix(".txt").exists())
+
     def test_synchronized_rename_updates_all_annotation_formats(self):
         source = os.path.join(self.images, "cat.png")
         target = os.path.join(self.images, "Cat-renamed.png")
@@ -272,6 +353,17 @@ class FileOperationsTest(unittest.TestCase):
                 json.load(source_file)[0]["image"],
                 "Cat-renamed.png",
             )
+
+    def test_batch_rename_refuses_two_new_images_with_one_xml_destination(self):
+        root = Path(self.images)
+        mapping = {root / "a.jpg": root / "new.jpg", root / "b.png": root / "new.png"}
+        for path in mapping:
+            save_image(str(path), "white")
+            write_xml(str(path.with_suffix(".xml")), str(path))
+        before = {path: path.read_bytes() for path in root.iterdir()}
+        with self.assertRaises(FileOperationError):
+            SynchronizedRenamer().rename(mapping)
+        self.assertEqual({path: path.read_bytes() for path in root.iterdir()}, before)
 
     def test_batch_rename_can_swap_names(self):
         first = os.path.join(self.images, "a.png")

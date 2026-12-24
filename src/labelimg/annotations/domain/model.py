@@ -150,6 +150,7 @@ class AnnotationStatus:
     verified: bool
     questioned: bool
     labels: frozenset
+    invalid: bool = False
 
 
 @dataclass

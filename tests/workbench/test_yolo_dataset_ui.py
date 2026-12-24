@@ -252,6 +252,14 @@ class YoloDatasetUiTest(unittest.TestCase):
             for index in range(self.window.file_list_widget.count())
         ]
 
+    def assert_invalid_mappings(self):
+        from labelimg.files.ui.list_widget import FILE_PERSISTENCE_FLAGS_ROLE
+
+        self.assertEqual(self.annotation_icons(), ["invalid", "invalid"])
+        for index in range(2):
+            flags = self.window.file_list_widget.item(index).data(FILE_PERSISTENCE_FLAGS_ROLE)
+            self.assertIn("invalid", flags)
+
     def test_restoring_mapping_and_reopening_same_annotation_directory_refreshes_all_icons(
         self,
     ):
@@ -261,7 +269,7 @@ class YoloDatasetUiTest(unittest.TestCase):
         with patch.object(self.window, "error_message") as error:
             self.window.import_dir_images(str(self.images))
         self.assertTrue(error.called)
-        self.assertEqual(self.annotation_icons(), ["unannotated", "unannotated"])
+        self.assert_invalid_mappings()
         mapping.write_bytes(original)
         with patch(
             "PyQt5.QtWidgets.QFileDialog.getExistingDirectory",
@@ -279,7 +287,7 @@ class YoloDatasetUiTest(unittest.TestCase):
         with patch.object(self.window, "error_message") as error:
             self.window.import_dir_images(str(self.images))
         self.assertTrue(error.called)
-        self.assertEqual(self.annotation_icons(), ["unannotated", "unannotated"])
+        self.assert_invalid_mappings()
         mapping.write_bytes(original)
         with patch(
             "PyQt5.QtWidgets.QFileDialog.getExistingDirectory",
@@ -327,7 +335,7 @@ class YoloDatasetUiTest(unittest.TestCase):
         with patch.object(self.window, "error_message") as error:
             self.window.import_dir_images(str(self.images))
         self.assertTrue(error.called)
-        self.assertEqual(self.annotation_icons(), ["unannotated", "unannotated"])
+        self.assert_invalid_mappings()
         mapping.write_text(content, encoding="utf8")
         with patch(
             "PyQt5.QtWidgets.QFileDialog.getExistingDirectory",

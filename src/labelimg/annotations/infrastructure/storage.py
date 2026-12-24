@@ -1,11 +1,14 @@
 """Physical annotation resource identity and save coordination."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 import hashlib
 import os
 import shutil
 import tempfile
 import threading
+import time
 import uuid
 
 from labelimg.annotations.domain.model import AnnotationDocumentError
@@ -14,7 +17,7 @@ from labelimg.annotations.infrastructure.formats.yolo_classes import (
     read_class_content,
     resolve_yolo_classes,
 )
-from labelimg.platform.recovery import MISSING_FINGERPRINT, ResourceFingerprint
+from labelimg.platform.recovery import MISSING_FINGERPRINT, RecoveryError, ResourceFingerprint
 
 
 @dataclass(frozen=True)
@@ -65,11 +68,13 @@ class AnnotationStorageError(RuntimeError):
 
 
 class AnnotationStorageConflict(AnnotationStorageError):
-    def __init__(self, mismatches):
+    def __init__(self, mismatches, *, backups=()):
+        self.backups = tuple(backups)
         self.mismatches = tuple(mismatches)
         super().__init__(
             "annotation resources changed outside LabelImg: %s"
-            % ", ".join(path for path, _expected, _actual in mismatches)
+            % ", ".join(path for path, _expected, _actual in self.mismatches)
+            + ("\nOriginal backups: " + ", ".join(self.backups) if self.backups else "")
         )
 
 
@@ -397,10 +402,27 @@ def _atomic_remove(target):
     os.replace(target, backup)
     try:
         os.remove(backup)
+        log = _publication_log.get()
+        if log is not None:
+            log[target] = MISSING_FINGERPRINT
     except Exception:
         if not os.path.exists(target) and os.path.exists(backup):
             os.replace(backup, target)
         raise
+
+
+_publication_log = ContextVar("annotation_publications", default=None)
+
+
+@contextmanager
+def track_publications():
+    """Track only physically published files, excluding read-only dependencies."""
+    published = {}
+    token = _publication_log.set(published)
+    try:
+        yield published
+    finally:
+        _publication_log.reset(token)
 
 
 def _atomic_commit_staged(staged_pairs, replace=os.replace):
@@ -408,9 +430,16 @@ def _atomic_commit_staged(staged_pairs, replace=os.replace):
         (os.path.abspath(staged), os.path.abspath(target))
         for staged, target in staged_pairs
     )
+    # Capture our own version before os.replace. Reading the destination
+    # afterwards could give us a concurrent writer's version instead.
+    log = _publication_log.get()
+    if log is not None:
+        identities = {target: fingerprint_path(staged) for staged, target in staged_pairs}
     if len(staged_pairs) == 1:
         staged, target = staged_pairs[0]
         replace(staged, target)
+        if log is not None:
+            log.update(identities)
         return
 
     backups = {}
@@ -450,6 +479,8 @@ def _atomic_commit_staged(staged_pairs, replace=os.replace):
             )
         raise
     else:
+        if log is not None:
+            log.update(identities)
         for backup in backups.values():
             try:
                 if os.path.exists(backup):
@@ -458,6 +489,74 @@ def _atomic_commit_staged(staged_pairs, replace=os.replace):
                 # The new resources are already committed. A locked backup
                 # must not make callers retain a stale saved baseline.
                 pass
+
+
+_REPLACE_RETRY_DELAYS = (0.05, 0.10, 0.20, 0.40)
+
+
+def _replace_with_retry(source, target, verify=None):
+    """Retry transient Windows sharing failures around atomic replacement."""
+    for delay in (*_REPLACE_RETRY_DELAYS, None):
+        try:
+            if verify is not None:
+                verify()
+            os.replace(source, target)
+            return
+        except OSError as error:
+            transient = (
+                isinstance(error, PermissionError)
+                or getattr(error, 'winerror', None) in (5, 32, 33)
+            )
+            if delay is None or not transient:
+                raise
+            time.sleep(delay)
+
+
+def restore_resources(contents, fingerprints=(), *, only_if=None, restored=None):
+    """Restore owned versions only, rechecking after each sharing violation."""
+    original = dict(fingerprints)
+    errors, conflicts, backups = [], [], []
+    for path, content in contents:
+        def verify(path=path):
+            if only_if is not None:
+                actual = fingerprint_path(path)
+                if actual != only_if[path]:
+                    raise AnnotationStorageConflict(((path, only_if[path], actual),))
+
+        try:
+            if content is None:
+                verify()
+                if os.path.exists(path):
+                    os.remove(path)
+                if restored is not None:
+                    restored[path] = MISSING_FINGERPRINT
+                continue
+            descriptor, staged = tempfile.mkstemp(prefix=".labelimg-relabel-", dir=os.path.dirname(path))
+            try:
+                with os.fdopen(descriptor, "wb") as output:
+                    output.write(content)
+                prior = original.get(path)
+                if prior is not None and prior.exists:
+                    os.utime(staged, ns=(os.stat(staged).st_atime_ns, prior.modified_ns))
+                identity = fingerprint_path(staged) if restored is not None else None
+                try:
+                    _replace_with_retry(staged, path, verify)
+                except (AnnotationStorageConflict, OSError):
+                    backups.append(staged)
+                    raise
+                if restored is not None:
+                    restored[path] = identity
+            finally:
+                if staged not in backups and os.path.exists(staged):
+                    os.remove(staged)
+        except AnnotationStorageConflict as conflict:
+            conflicts.extend(conflict.mismatches)
+        except Exception as error:
+            errors.append("%s: %s" % (path, error))
+    if errors:
+        raise RecoveryError("Annotation rollback failed: %s" % "; ".join((*errors, *backups)))
+    if conflicts:
+        raise AnnotationStorageConflict(conflicts, backups=backups)
 
 
 def _stable_labels(labels):

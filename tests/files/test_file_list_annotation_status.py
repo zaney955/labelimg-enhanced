@@ -610,6 +610,26 @@ class FileListAnnotationStatusTest(unittest.TestCase):
         with open(second_path, "rb") as source:
             self.assertEqual(source.read(), second_before)
 
+    def test_review_recovery_never_replaces_external_edit_after_publication(self):
+        target = os.path.join(self.annotation_dir, "02_annotated.xml")
+        real_save = self.window.annotation_workspace.save
+
+        def external_edit(*args, **kwargs):
+            result = real_save(*args, **kwargs)
+            with open(target, "wb") as stream:
+                stream.write(b"external")
+            return result
+
+        change = ReviewRecoveryRecord(
+            image_path=self.image_paths[1], prior_verified=True, prior_questioned=False,
+            result_verified=False, result_questioned=False, annotation_path=target,
+        )
+        with patch.object(self.window.annotation_workspace, "save", side_effect=external_edit):
+            with self.assertRaises(FileRecoveryError):
+                self.window.review_state_transaction.recover((change,))
+        with open(target, "rb") as stream:
+            self.assertEqual(stream.read(), b"external")
+
     def test_review_recovery_rolls_back_a_save_that_raises_after_commit(self):
         annotation_path = os.path.join(
             self.annotation_dir, "02_annotated.xml"

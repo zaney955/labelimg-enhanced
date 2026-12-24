@@ -61,6 +61,9 @@ class _RecordingWorkspace:
         self.saved = []
         self.batches = []
 
+    def needs_target_selection(self, image_path, target):
+        return False
+
     def load_for_image(self, _image_path, _image_data):
         return None
 

@@ -1,9 +1,9 @@
 """Directory-level annotation paths, status, and candidate labels."""
 
 from dataclasses import dataclass, replace
+from pathlib import Path
 import hashlib
 import os
-from xml.etree import ElementTree
 
 from labelimg.annotations.domain.model import (
     AnnotationDocumentError,
@@ -21,13 +21,16 @@ from labelimg.annotations.infrastructure.formats.create_ml_collection import (
     normalize_image_reference,
 )
 from labelimg.annotations.infrastructure.formats.yolo_classes import (
+    is_yolo_class_table,
     resolve_yolo_classes,
     yolo_class_candidates,
     yolo_dataset_root,
 )
 from labelimg.annotations.infrastructure.formats.yolo import (
     decode_yolo_classes,
+    parse_yolo,
 )
+from labelimg.annotations.infrastructure.formats.pascal_voc import parse_voc
 from labelimg.annotations.infrastructure.storage import (
     AnnotationResource,
     AnnotationSaveRequest,
@@ -55,6 +58,7 @@ class WorkspaceDocument:
     annotation_path: str
     annotation_format: AnnotationFormat
     document: AnnotationDocument
+    fingerprints: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -256,6 +260,10 @@ class AnnotationWorkspace:
         statuses = []
         for annotation_path in self._document_paths_for_image(image_path):
             path_key = _cache_key(annotation_path)
+            cached = self._status_by_path.get(path_key)
+            if cached is not None and cached.invalid:
+                statuses.append(cached)
+                continue
             if (
                 annotation_path.lower().endswith(
                     AnnotationFormat.CREATE_ML.extension
@@ -268,7 +276,6 @@ class AnnotationWorkspace:
                 if status is not None:
                     statuses.append(status)
                 continue
-            cached = self._status_by_path.get(path_key)
             if cached is not None:
                 statuses.append(cached)
                 continue
@@ -344,72 +351,71 @@ class AnnotationWorkspace:
     def load(self, annotation_path, image_path, image_data):
         annotation_path = os.path.abspath(os.fspath(annotation_path))
         annotation_format = AnnotationFormat.from_path(annotation_path)
-        self.validate_annotation_resource(annotation_path)
-        mapping = None
-        if annotation_format is AnnotationFormat.YOLO:
-            mapping = resolve_yolo_classes(
-                annotation_path, allow_missing=True,
-                dataset_root=yolo_dataset_root(annotation_path, self._save_dir or self._image_dir),
+        if is_yolo_class_table(annotation_path):
+            raise AnnotationDocumentError("Class table: %s" % annotation_path)
+        # Parse exactly the bytes whose identities will guard the next write.
+        snapshots = {}
+
+        def read(path):
+            if path not in snapshots:
+                try:
+                    with open(path, "rb") as source:
+                        stat = os.fstat(source.fileno())
+                        data = source.read()
+                except FileNotFoundError:
+                    snapshots[path] = (None, MISSING_FINGERPRINT)
+                else:
+                    snapshots[path] = (data, ResourceFingerprint(
+                        exists=True, size=len(data), modified_ns=stat.st_mtime_ns,
+                        sha256=hashlib.sha256(data).hexdigest(),
+                    ))
+            return snapshots[path][0]
+
+        try:
+            content = read(annotation_path)
+            if content is None:
+                raise FileNotFoundError(annotation_path)
+            mapping = None
+            if annotation_format is AnnotationFormat.YOLO:
+                mapping = resolve_yolo_classes(
+                    annotation_path, allow_missing=True, read_content=read,
+                    dataset_root=yolo_dataset_root(annotation_path, self._save_dir or self._image_dir),
+                )
+                read(shared_yolo_classes_path(annotation_path, self._save_dir, self._image_dir))
+                self.confirm_class_mapping(mapping)
+            document = AnnotationDocument.load(
+                annotation_path, image_path, image_data, yolo_classes=mapping, content=content,
             )
-            self.confirm_class_mapping(mapping)
-        document = AnnotationDocument.load(
-            annotation_path,
-            image_path,
-            image_data,
-            yolo_classes=mapping,
-        )
-        if annotation_format is AnnotationFormat.YOLO:
+            fingerprints = tuple((path, fp) for path, (_, fp) in snapshots.items())
+            for path, fingerprint in fingerprints:
+                if fingerprint_path(path) != fingerprint:
+                    raise AnnotationDocumentError("Resource changed while reading: %s" % path)
+        except OSError as error:
+            raise AnnotationDocumentError(str(error)) from error
+        if mapping is not None:
             self.reserve_yolo_labels(document.class_names)
         self._confirmed_paths[_cache_key(image_path)] = annotation_path
-        for resource in self.resources_for(
-            annotation_format,
-            annotation_path,
-        ):
-            resource_key = _cache_key(resource)
-            if resource_key not in self._held_resources:
-                self._resource_fingerprints[resource_key] = (
-                    fingerprint_path(resource)
-                )
-                self._remember_resource_bytes(resource)
-        return WorkspaceDocument(
-            annotation_path,
-            annotation_format,
-            document,
-        )
+        for path, (data, fingerprint) in snapshots.items():
+            key = _cache_key(path)
+            if key not in self._held_resources:
+                self._resource_fingerprints[key] = fingerprint
+                self._resource_bytes[key] = data
+        return WorkspaceDocument(annotation_path, annotation_format, document, fingerprints)
 
     @staticmethod
     def validate_annotation_resource(annotation_path):
-        """Reject incomplete external files before they can look empty."""
+        """Use the same whole-document checks as the editor."""
         path = os.path.abspath(os.fspath(annotation_path))
         annotation_format = AnnotationFormat.from_path(path)
         try:
-            if annotation_format is AnnotationFormat.PASCAL_VOC:
-                root = ElementTree.parse(path).getroot()
-                if root.tag != "annotation":
-                    raise AnnotationDocumentError(
-                        "Pascal VOC root element must be annotation"
-                    )
-                return
             if annotation_format is AnnotationFormat.CREATE_ML:
                 AnnotationWorkspace.validate_create_ml_resource(path)
                 return
-            with open(path, "r", encoding="utf8") as source:
-                for line_number, line in enumerate(source, 1):
-                    fields = line.split()
-                    if not fields:
-                        continue
-                    if line.lstrip().startswith("#"):
-                        continue
-                    if len(fields) != 5:
-                        raise AnnotationDocumentError(
-                            "Invalid YOLO record on line %d" % line_number
-                        )
-                    int(fields[0])
-                    tuple(float(value) for value in fields[1:])
-        except AnnotationDocumentError:
-            raise
+            with open(path, "rb") as source:
+                parser = parse_voc if annotation_format is AnnotationFormat.PASCAL_VOC else parse_yolo
+                parser(source.read())
         except Exception as error:
-            raise AnnotationDocumentError(str(error)) from error
+            raise AnnotationDocumentError("%s: %s" % (path, error)) from error
 
     def load_for_image(self, image_path, image_data):
         image_key = _cache_key(image_path)
@@ -536,8 +542,9 @@ class AnnotationWorkspace:
         confirmed = self._confirmed_paths.get(_cache_key(image_path))
         if confirmed and _cache_key(confirmed) == _cache_key(target):
             return False
-        if confirmed and os.path.isfile(target):
-            return True  # Converting into an existing, different document.
+        if os.path.isfile(target):
+            # Also protect a destination created after an empty directory scan.
+            return True
         if not self._save_dir:
             return False
         if _cache_key(os.path.dirname(image_path)) == _cache_key(self._save_dir):
@@ -553,12 +560,16 @@ class AnnotationWorkspace:
         return confirmed is None
 
     def resources_for(self, annotation_format, annotation_path):
-        resources = annotation_resources(annotation_format, annotation_path)
         if annotation_format is AnnotationFormat.YOLO:
+            resources = annotation_resources(
+                annotation_format, annotation_path,
+                dataset_root=yolo_dataset_root(annotation_path, self._save_dir or self._image_dir),
+            )
             shared = shared_yolo_classes_path(annotation_path, self._save_dir, self._image_dir)
             if not any(_cache_key(path) == _cache_key(shared) for path in resources):
                 resources = (*resources, shared)
-        return resources
+            return resources
+        return annotation_resources(annotation_format, annotation_path)
 
     def _expected_resource_fingerprint(self, resource, fallback=None):
         key = _cache_key(resource)
@@ -614,6 +625,7 @@ class AnnotationWorkspace:
             annotation_format.extension
         ):
             annotation_path += annotation_format.extension
+        ensure_annotation_owner(document.image_path, annotation_path, self._save_dir, self._image_dir)
         if annotation_format is AnnotationFormat.CREATE_ML:
             document = self._bind_create_ml_record(
                 document, annotation_path
@@ -677,9 +689,15 @@ class AnnotationWorkspace:
         self._confirmed_paths[_cache_key(document.image_path)] = saved_path
         if vocabulary:
             self.reserve_yolo_labels(vocabulary.names)
+        saved_key = _cache_key(saved_path)
         for resource, fingerprint in storage_result.fingerprints:
             self._resource_fingerprints[_cache_key(resource)] = fingerprint
             self._remember_resource_bytes(resource)
+            if _cache_key(resource) == saved_key:
+                if fingerprint.exists:
+                    self._modified_ns_by_path[saved_key] = fingerprint.modified_ns
+                else:
+                    self._modified_ns_by_path.pop(saved_key, None)
         if empty_pascal:
             self.record(annotation_path, ())
             self._status_by_path[_cache_key(annotation_path)] = (
@@ -766,6 +784,7 @@ class AnnotationWorkspace:
             ),
         )
         for resource, fingerprint in storage_results[0].fingerprints:
+            self._modified_ns_by_path[_cache_key(resource)] = fingerprint.modified_ns
             self._resource_fingerprints[_cache_key(resource)] = fingerprint
             self._remember_resource_bytes(resource)
         saves = []
@@ -841,7 +860,7 @@ class AnnotationWorkspace:
                 if progress is not None:
                     progress()
                 path = os.path.abspath(os.path.join(root, filename))
-                if filename.casefold() == "classes.txt":
+                if is_yolo_class_table(path):
                     resource_paths.add(path)
                     continue
                 try:
@@ -906,19 +925,19 @@ class AnnotationWorkspace:
                 related = {}
                 if annotation_format is AnnotationFormat.YOLO:
                     try:
-                        directory = os.path.dirname(annotation_path)
-                        if directory not in classes_by_directory:
+                        label_dir = os.path.dirname(annotation_path)
+                        if label_dir not in classes_by_directory:
                             mapping = resolve_yolo_classes(
                                 annotation_path,
-                                candidates=class_candidates_by_directory[directory],
+                                candidates=class_candidates_by_directory[label_dir],
                                 dataset_root=yolo_dataset_root(annotation_path, self._save_dir or self._image_dir),
                                 read_content=lambda path: contents.get(_cache_key(path)),
                                 allow_missing=True,
                             )
-                            classes_by_directory[directory] = mapping.names
+                            classes_by_directory[label_dir] = mapping.names
                             if mapping.requires_confirmation:
                                 self._indexed_yolo_mappings[(mapping.source, mapping.content_digest)] = mapping
-                        classes = classes_by_directory[directory]
+                        classes = classes_by_directory[label_dir]
                         self.reserve_yolo_labels(classes)
                         related["classes.txt"] = "\n".join(classes).encode("utf8")
                     except AnnotationDocumentError:
@@ -1022,6 +1041,7 @@ class AnnotationWorkspace:
         if str(annotation_path).lower().endswith(
             AnnotationFormat.CREATE_ML.extension
         ) and os.path.isfile(annotation_path):
+            self._status_by_path.pop(_cache_key(annotation_path), None)
             self._record_create_ml_resource(annotation_path)
             return self.candidate_labels
         self._labels_by_path[_cache_key(annotation_path)] = {
@@ -1093,9 +1113,12 @@ class AnnotationWorkspace:
         for paths in self._create_ml_paths_by_match_key.values():
             paths.discard(path)
         try:
-            collection = CreateMLAnnotationCollection.read(
-                path, content=content
-            ) if content is not None else CreateMLAnnotationCollection.read(path)
+            # Even an invalid collection may identify images by reference.
+            # Keep those links so opening them reports the validation error.
+            collection = (
+                CreateMLAnnotationCollection.read(path, content=content)
+                if content is not None else CreateMLAnnotationCollection.read(path)
+            )
         except (OSError, CreateMLCollectionError):
             return
         for record in collection.records:
@@ -1117,6 +1140,10 @@ class AnnotationWorkspace:
                     self._create_ml_paths_by_match_key.setdefault(
                         match_key, set()
                     ).add(path)
+            status = self._status_by_path.get(path_key)
+            if status is not None and status.invalid:
+                self._create_ml_labels_by_record[(path_key, image_name_key)] = set()
+                continue
             self._create_ml_labels_by_record[
                 (path_key, image_name_key)
             ] = set(record.labels)
@@ -1183,7 +1210,7 @@ class AnnotationWorkspace:
         for path in sorted(matched, key=lambda value: value.casefold()):
             if path not in paths:
                 paths.append(path)
-        return tuple(paths)
+        return tuple(path for path in paths if not is_yolo_class_table(path))
 
     def _create_ml_status_for_image(self, annotation_path, image_path):
         path_key = _cache_key(annotation_path)
@@ -1335,18 +1362,7 @@ def annotation_stems_for_image(image_path, save_dir=None, image_dir=None):
         return (stem,)
     save_dir = os.path.abspath(os.fspath(save_dir))
     flat = os.path.join(save_dir, os.path.basename(stem))
-    # When a split image folder is paired with the labels root, preserve
-    # the split relative to the conventional images root.
-    if os.path.basename(save_dir).casefold() == "labels":
-        parent = os.path.dirname(image_path)
-        while True:
-            if os.path.basename(parent).casefold() == "images":
-                image_dir = parent
-                break
-            previous = parent
-            parent = os.path.dirname(parent)
-            if parent == previous:
-                break
+    image_dir = _mapping_root(image_path, save_dir, image_dir)
     if image_dir:
         try:
             relative = os.path.relpath(stem, image_dir)
@@ -1357,6 +1373,59 @@ def annotation_stems_for_image(image_path, save_dir=None, image_dir=None):
             if _cache_key(mapped) != _cache_key(flat):
                 return (mapped, flat)
     return (flat,)
+
+
+def _mapping_root(image_path, save_dir, image_dir):
+    # Opening images/train against labels still uses the entire images root.
+    if save_dir and Path(save_dir).name.casefold() == "labels":
+        for parent in Path(image_path).parents:
+            if parent.name.casefold() == "images":
+                return str(parent)
+    return image_dir
+
+
+_IMAGE_SUFFIXES = frozenset({
+    ".bmp", ".cur", ".gif", ".icns", ".ico", ".jpeg", ".jpg", ".pbm", ".pgm",
+    ".png", ".ppm", ".svg", ".svgz", ".tga", ".tif", ".tiff", ".wbmp", ".webp",
+    ".xbm", ".xpm", ".jfif", ".avif",
+})
+
+
+def ensure_annotation_owner(image_path, annotation_path, save_dir=None, image_dir=None):
+    """Refuse ambiguous implicit single-image targets. JSON owns individual records."""
+    if is_yolo_class_table(annotation_path):
+        raise AnnotationDocumentError("Class table: %s" % annotation_path)
+    target = Path(annotation_path).absolute()
+    image = Path(image_path).absolute()
+    if (target.suffix.casefold() not in {".xml", ".txt"}
+            or os.path.normcase(target.stem) != os.path.normcase(image.stem)):
+        return
+
+    # A legacy flat annotation may be referenced by images in several splits.
+    root = _mapping_root(image, save_dir, image_dir)
+    recursive = (root and save_dir and target.parent == Path(save_dir).absolute()
+                 and image.is_relative_to(Path(root).absolute()))
+    def raise_error(error):
+        raise error
+
+    if recursive:
+        locations = ((directory, names) for directory, _, names in os.walk(root, onerror=raise_error))
+    elif image.parent.is_dir():
+        locations = ((image.parent, os.listdir(image.parent)),)
+    else:
+        return
+    owners = [str(image)]
+    prefix = image.stem.casefold() + "."
+    for directory, names in locations:
+        for name in names:
+            if not name.casefold().startswith(prefix):
+                continue
+            candidate = Path(directory) / name
+            if (candidate != image and os.path.normcase(candidate.stem) == os.path.normcase(image.stem)
+                    and candidate.suffix.casefold() in _IMAGE_SUFFIXES and candidate.is_file()):
+                owners.append(str(candidate))
+    if len(owners) > 1:
+        raise AnnotationDocumentError("Ambiguous annotation %s: %s" % (target, ", ".join(owners)))
 
 
 def _cache_key(path):
@@ -1408,17 +1477,18 @@ def _merge_statuses(statuses):
         ),
         questioned=questioned,
         labels=frozenset(labels),
+        invalid=any(status.invalid for status in statuses),
     )
 
 
-def annotation_resources(annotation_format, annotation_path):
+def annotation_resources(annotation_format, annotation_path, *, dataset_root=None):
     annotation_path = os.path.abspath(os.fspath(annotation_path))
     if annotation_format is AnnotationFormat.YOLO:
         try:
             resources = resolve_yolo_classes(
-                annotation_path, allow_missing=True
+                annotation_path, allow_missing=True, dataset_root=dataset_root
             ).resources
         except AnnotationDocumentError:
-            resources = yolo_class_candidates(annotation_path)
+            resources = yolo_class_candidates(annotation_path, dataset_root)
         return (annotation_path, *resources)
     return (annotation_path,)

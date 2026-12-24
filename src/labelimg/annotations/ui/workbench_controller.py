@@ -395,6 +395,7 @@ class AnnotationActionsMixin:
             self.statusBar().clear_important_message(source="annotation-sync")
             self._watch_current_annotation_document()
             return
+        loaded = None
         try:
             if os.path.isfile(target):
                 loaded = self.annotation_workspace.load(
@@ -423,9 +424,10 @@ class AnnotationActionsMixin:
             and self._annotation_document_content_signature(document)
             == self._annotation_content_signature(view.snapshot)
         ):
-            self.annotation_workspace.refresh_resource(target)
+            if loaded is None:
+                self.annotation_workspace.refresh_resource(target)
             self.annotation_editing.update_baseline_fingerprint(
-                image_key, self._annotation_baseline(target)[1]
+                image_key, self._annotation_baseline(target, loaded)[1]
             )
             self.annotation_workspace.record_document(
                 image_key,
@@ -441,7 +443,7 @@ class AnnotationActionsMixin:
         self.annotation_editing.rebase_image(
             image_key,
             snapshot,
-            baseline=self._annotation_baseline(target),
+            baseline=self._annotation_baseline(target, loaded),
         )
         self.annotation_workspace.record_document(
             image_key,
@@ -530,7 +532,7 @@ class AnnotationActionsMixin:
         ).path_for(self.annotation_format)
 
 
-    def _activate_annotation_history(self):
+    def _activate_annotation_history(self, loaded=None):
         if not self.file_path:
             return
         image_key = os.path.abspath(self.file_path)
@@ -545,7 +547,7 @@ class AnnotationActionsMixin:
             view = self.annotation_editing.open_image(
                 image_key,
                 snapshot,
-                saved_baseline=self._annotation_baseline(target),
+                saved_baseline=self._annotation_baseline(target, loaded),
             )
         else:
             self.annotation_editing.select_image(image_key)
@@ -571,7 +573,7 @@ class AnnotationActionsMixin:
                 view = self.annotation_editing.rebase_image(
                     image_key,
                     loaded_snapshot,
-                    baseline=self._annotation_baseline(target),
+                    baseline=self._annotation_baseline(target, loaded),
                 )
             else:
                 target = self._current_annotation_target()
@@ -583,7 +585,7 @@ class AnnotationActionsMixin:
                     )
                 ):
                     self.annotation_editing.update_baseline_fingerprint(
-                        image_key, self._annotation_baseline(target)[1]
+                        image_key, self._annotation_baseline(target, loaded)[1]
                     )
                 if loaded_snapshot != view.snapshot:
                     self.annotation_scene.project(
@@ -917,7 +919,7 @@ class AnnotationActionsMixin:
             self.auto_save_timer.stop()
 
 
-    def _rebase_current_history(self, annotation_path):
+    def _rebase_current_history(self, annotation_path, loaded=None):
         if self.annotation_editing.view is None:
             self.set_clean()
             return
@@ -925,17 +927,19 @@ class AnnotationActionsMixin:
         self.annotation_editing.rebase_image(
             self.file_path,
             snapshot,
-            baseline=self._annotation_baseline(annotation_path),
+            baseline=self._annotation_baseline(annotation_path, loaded),
         )
         self.annotation_editing.select_image(self.file_path)
         self._sync_annotation_history_ui()
         self._watch_current_annotation_document()
 
 
-    def _annotation_baseline(self, annotation_path):
+    def _annotation_baseline(self, annotation_path, loaded=None):
         annotation_path = os.path.abspath(
             os.fspath(annotation_path)
         )
+        if getattr(loaded, "fingerprints", ()) and loaded.annotation_path == annotation_path:
+            return annotation_path, loaded.fingerprints
         annotation_format = AnnotationFormat.from_path(annotation_path)
         return (
             annotation_path,
@@ -1291,9 +1295,9 @@ class AnnotationActionsMixin:
             else 'unreviewed'
         )
         return (
-            'annotated' if status.has_annotations else 'unannotated',
+            'invalid' if status.invalid else 'annotated' if status.has_annotations else 'unannotated',
             review,
-            self.file_persistence_flags(image_path, choices=choices),
+            self.file_persistence_flags(image_path, choices=choices, invalid=entry.status.invalid),
         )
 
     def file_annotation_labels(self, image_path):
@@ -1336,6 +1340,12 @@ class AnnotationActionsMixin:
             )
             if answer != QMessageBox.Yes:
                 return
+        views = (
+            self.annotation_editing.view_image(path, touch=False)
+            for path in paths if self.annotation_editing.has_image(path)
+        )
+        if not self._resolve_history_targets(views):
+            return
         if (
             self.annotation_editing.pending
             or self.annotation_editing.edit_open
@@ -1343,11 +1353,8 @@ class AnnotationActionsMixin:
             self._cancel_annotation_edit_for_navigation()
 
         interrupted_index = self.invalidate_directory_load_for_file_operation()
-        result = self.review_state_transaction.apply(
-            paths,
-            state,
-            self.annotation_format,
-        )
+        with self._suspend_annotation_watches():
+            result = self.review_state_transaction.apply(paths, state, self.annotation_format)
         for update in result.updates:
             if update.image_path == self.file_path:
                 if update.snapshot is not None:
@@ -1367,6 +1374,9 @@ class AnnotationActionsMixin:
                     update.document and update.document.questioned
                 )
                 self.review_control.set_state(state)
+                self._sync_annotation_target_ui()
+                self._sync_annotation_history_ui()
+                self._watch_current_annotation_document()
         if len(paths) == 1 and not interrupted_index:
             self.update_file_list_item_status(paths[0])
         else:
@@ -2104,8 +2114,8 @@ class AnnotationActionsMixin:
         return list(self.annotation_workspace.entry(image_path).paths)
 
 
-    def file_persistence_flags(self, image_path, choices=None):
-        flags = []
+    def file_persistence_flags(self, image_path, choices=None, *, invalid=False):
+        flags = ["invalid"] if invalid else []
         if self.annotation_editing.has_image(image_path):
             view = self.annotation_editing.view_image(
                 image_path, touch=False
@@ -2270,7 +2280,7 @@ class AnnotationActionsMixin:
                 self.file_path,
                 loaded.annotation_path,
             )
-            self._rebase_current_history(loaded.annotation_path)
+            self._rebase_current_history(loaded.annotation_path, loaded)
         return True
 
 

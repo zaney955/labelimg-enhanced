@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+import logging
 import os
 import platform
 import shutil
@@ -16,6 +17,9 @@ from labelimg.annotations import (
     AnnotationFormat,
     annotation_resources,
     annotation_stems_for_image,
+    ensure_annotation_owner,
+    is_yolo_class_table,
+    AnnotationDocumentError,
     fingerprint_path,
 )
 from labelimg.platform.recovery import TrashIdentity, TrashedResource
@@ -310,7 +314,14 @@ def exact_annotation_paths(image_path, save_dir=None, image_dir=None):
     for directory in annotation_directories(image_path, save_dir, image_dir):
         stem = os.path.join(directory, image_stem)
         paths.extend(stem + extension for extension in ANNOTATION_EXTENSIONS)
-    return tuple(paths)
+    return tuple(path for path in paths if not is_yolo_class_table(path))
+
+
+def _check_owner(image, path, save_dir, image_dir):
+    try:
+        ensure_annotation_owner(image, path, save_dir, image_dir)
+    except (AnnotationDocumentError, OSError) as error:
+        raise FileOperationError(str(error)) from error
 
 
 class AnnotationFileService:
@@ -651,6 +662,7 @@ class AnnotationFileService:
                 if not os.path.isfile(path):
                     continue
                 if key in exact_keys:
+                    _check_owner(image_path, path, self.save_dir, self.image_dir)
                     add_image_resource(path)
                     continue
                 if not path.lower().endswith(".json"):
@@ -671,7 +683,7 @@ class AnnotationFileService:
                     os.path.basename(image_path)
                 )[0]
                 yolo_path = os.path.join(directory, image_stem + ".txt")
-                if not os.path.isfile(yolo_path):
+                if is_yolo_class_table(yolo_path) or not os.path.isfile(yolo_path):
                     continue
                 for resource in annotation_resources(AnnotationFormat.YOLO, yolo_path):
                     add_image_resource(resource)
@@ -698,8 +710,15 @@ class AnnotationFileService:
             os.path.normcase(os.path.abspath(path))
             for path in exact_annotation_paths(image_path, self.save_dir, self.image_dir)
         }
+        candidates = tuple(self._annotation_candidates(image_path))
+        for path in candidates:
+            if os.path.isfile(path):
+                try:
+                    _check_owner(image_path, path, self.save_dir, self.image_dir)
+                except FileOperationError as error:
+                    return [], [(path, error)], []
         seen = set()
-        for path in self._annotation_candidates(image_path):
+        for path in candidates:
             path = os.path.abspath(path)
             key = os.path.normcase(path)
             if key in seen or not os.path.isfile(path):
@@ -915,6 +934,7 @@ class SynchronizedRenamer:
 
     def _validate_image_mapping(self, mapping):
         targets = set()
+        target_stems = set()
         source_keys = {
             os.path.normcase(path) for path in mapping
         }
@@ -940,6 +960,10 @@ class SynchronizedRenamer:
                     "Multiple images have the same target path: %s"
                     % target
                 )
+            stem = os.path.splitext(target_key)[0]
+            if stem in target_stems:
+                raise FileOperationError("Ambiguous image stems after rename: %s" % stem)
+            target_stems.add(stem)
             targets.add(target_key)
             if os.path.exists(target) and target_key not in source_keys:
                 raise FileOperationError(
@@ -951,6 +975,7 @@ class SynchronizedRenamer:
         byte_outputs = {}
         sources = set(mapping)
         source_owner = {}
+        target_owner = {}
 
         for source, target in mapping.items():
             move_outputs[source] = target
@@ -966,8 +991,9 @@ class SynchronizedRenamer:
                         directory,
                         old_stem + extension,
                     )
-                    if not os.path.isfile(annotation_source):
+                    if is_yolo_class_table(annotation_source) or not os.path.isfile(annotation_source):
                         continue
+                    _check_owner(source, annotation_source, self.save_dir, self.image_dir)
                     self._claim_source(
                         source_owner,
                         annotation_source,
@@ -977,6 +1003,10 @@ class SynchronizedRenamer:
                         directory,
                         new_stem + extension,
                     )
+                    # Two new output names can collide before either exists.
+                    # Claim the path before assigning to the byte-output map.
+                    self._claim_source(target_owner, annotation_target, target)
+                    _check_owner(target, annotation_target, self.save_dir, self.image_dir)
                     sources.add(annotation_source)
                     if extension == ".txt":
                         move_outputs[annotation_source] = annotation_target
@@ -1093,9 +1123,6 @@ class SynchronizedRenamer:
                 _atomic_write_bytes(target, content)
                 created_targets.append(target)
 
-            for temporary in staged.values():
-                if os.path.exists(temporary):
-                    os.remove(temporary)
         except Exception as error:
             rollback_failures = self._rollback(
                 staged,
@@ -1108,6 +1135,18 @@ class SynchronizedRenamer:
                     rollback_failures
                 )
             raise FileOperationError(message) from error
+
+        # Publication is complete. A failed cleanup must never undo a rename
+        # after another backup has already been discarded.
+        for source, temporary in staged.items():
+            if source in move_outputs:
+                continue
+            try:
+                os.remove(temporary)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                logging.getLogger(__name__).warning("Rename backup retained: %s (%s)", temporary, error)
 
     @staticmethod
     def _rollback(staged, created_targets, moved_target_sources):
@@ -1123,8 +1162,11 @@ class SynchronizedRenamer:
             except Exception as error:
                 failures.append("%s (%s)" % (target, error))
 
+        moved_sources = set(moved_target_sources.values())
         for source, temporary in staged.items():
             if not os.path.exists(temporary):
+                if source not in moved_sources:
+                    failures.append("Missing backup for %s (%s)" % (source, temporary))
                 continue
             try:
                 os.replace(temporary, source)
@@ -1139,6 +1181,12 @@ class SynchronizedRenamer:
                 os.replace(temporary, source)
             except Exception as error:
                 failures.append("%s (%s)" % (source, error))
+
+        if failures:
+            # One original is unavailable. Keep all rewritten XML/JSON until
+            # the user can determine which versions are needed for recovery.
+            failures.extend("Retained %s at %s" % pair for pair in displaced.items())
+            return failures
 
         for temporary in displaced.values():
             try:

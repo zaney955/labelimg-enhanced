@@ -1,13 +1,12 @@
 """Read-only cleanup plans for the selected image/annotation directory pair."""
 
 from dataclasses import dataclass, field
-import math
 import os
 from xml.etree import ElementTree
 
 from labelimg.annotations import (
     CreateMLAnnotationCollection, CreateMLRecordIdentity,
-    annotation_stems_for_image, fingerprint_path,
+    annotation_stems_for_image, fingerprint_path, is_yolo_class_table, parse_voc, parse_yolo,
 )
 from labelimg.files.application.operations import FileOperationError
 
@@ -130,23 +129,10 @@ def _inspect(path, content, mapped_images, by_name):
         return "whitespace", mapped_images
     extension = os.path.splitext(path)[1].casefold()
     if extension == ".xml":
-        root = ElementTree.fromstring(content)
-        if root.tag != "annotation":
-            raise ValueError("Not a Pascal VOC annotation")
-        objects = root.findall("object")
-        for item in objects:
-            if not item.findtext("name", "").strip():
-                raise ValueError("Missing object name")
-            for field in ("xmin", "ymin", "xmax", "ymax"):
-                if not math.isfinite(float(item.findtext("bndbox/" + field, ""))):
-                    raise ValueError("Invalid bounding box")
-        return ("noObjects" if not objects else ""), mapped_images
+        _, shapes = parse_voc(content)
+        return ("noObjects" if not shapes else ""), mapped_images
     if extension == ".txt":
-        rows = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-        for row in rows:
-            fields = row.split()
-            if len(fields) != 5 or int(fields[0]) < 0 or not all(math.isfinite(float(value)) for value in fields[1:]):
-                raise ValueError("Not a YOLO detection annotation")
+        _, rows = parse_yolo(content)
         return ("noObjects" if not rows else ""), mapped_images
     collection = CreateMLAnnotationCollection.read(path, content=content, strict=True)
     matches = set()
@@ -180,7 +166,7 @@ def scan_cleanup(image_dir, annotation_dir, extensions, report=None):
             if path_key(path) in seen or os.path.splitext(path)[1].casefold() not in (".xml", ".txt", ".json"):
                 continue
             seen.add(path_key(path))
-            if os.path.basename(path).casefold() in ("classes.txt", "predefined_classes.txt"):
+            if is_yolo_class_table(path):
                 continue
             try:
                 before = fingerprint_path(path)

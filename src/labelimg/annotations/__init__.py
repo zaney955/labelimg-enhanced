@@ -28,9 +28,13 @@ __all__ = (
     "LabelReplacementTransaction",
     "annotation_resources",
     "annotation_stems_for_image",
+    "ensure_annotation_owner",
+    "is_yolo_class_table",
     "fingerprint_image",
     "fingerprint_path",
     "save_document",
+    "parse_voc",
+    "parse_yolo",
 )
 
 _EXPORT_MODULES = {
@@ -58,9 +62,13 @@ _EXPORT_MODULES = {
     "ReviewStateTransaction": "labelimg.annotations.application.review",
     "LabelReplacementTransaction": "labelimg.annotations.application.label_replace",
     "annotation_resources": "labelimg.annotations.application.workspace",
+    "ensure_annotation_owner": "labelimg.annotations.application.workspace",
+    "is_yolo_class_table": "labelimg.annotations.infrastructure.formats.yolo_classes",
     "annotation_stems_for_image": "labelimg.annotations.application.workspace",
     "fingerprint_image": "labelimg.annotations.infrastructure.storage",
     "fingerprint_path": "labelimg.annotations.infrastructure.storage",
+    "parse_voc": "labelimg.annotations.infrastructure.formats.pascal_voc",
+    "parse_yolo": "labelimg.annotations.infrastructure.formats.yolo",
     "save_document": "labelimg.annotations.infrastructure.document",
 }
 

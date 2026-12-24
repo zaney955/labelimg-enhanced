@@ -61,6 +61,7 @@ class ReviewOverlayTest(unittest.TestCase):
         image.fill(QColor("#BAC9D8"))
         self.assertTrue(image.save(str(path)))
         self.assertTrue(self.window.load_file(str(path)))
+        self.window.annotation_workspace.set_image_dir(self.root)
         self.window.set_zoom(100)
         self.app.processEvents()
         for bar in self.window.scroll_bars.values():

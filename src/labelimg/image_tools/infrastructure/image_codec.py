@@ -82,6 +82,25 @@ class _EncodingProfile:
     jpeg_subsampling: int | None
 
 
+def _validate_source(image, expected_format):
+    if image.format != expected_format:
+        raise UnsupportedImageFile("the file content does not match its extension")
+    if image.mode not in ("L", "RGB", "RGBA"):
+        raise UnsupportedImageFile("only 8-bit L, RGB, and RGBA images are supported")
+    if image.format == "PNG":
+        # Pillow exposes 16-bit truecolor PNGs as RGB(A) after downsampling.
+        # Inspect IHDR on the same open stream before loading any pixels.
+        stream = image.fp
+        offset = stream.tell()
+        try:
+            stream.seek(24)
+            depth = stream.read(1)
+        finally:
+            stream.seek(offset)
+        if depth != bytes([8]) or image.n_frames != 1:
+            raise UnsupportedImageFile("only single-frame 8-bit PNG images are supported")
+
+
 class ImageFileCodec:
     """Hide supported-format, channel-order, and metadata handling."""
 
@@ -103,14 +122,7 @@ class ImageFileCodec:
             )
         try:
             with Image.open(path) as image:
-                if image.format != expected_format:
-                    raise UnsupportedImageFile(
-                        "the file content does not match its extension"
-                    )
-                if image.mode not in ("L", "RGB", "RGBA"):
-                    raise UnsupportedImageFile(
-                        "only 8-bit L, RGB, and RGBA images are supported"
-                    )
+                _validate_source(image, expected_format)
                 orientation = _orientation_from_info(image)
                 size = (
                     (image.height, image.width)
@@ -134,15 +146,8 @@ class ImageFileCodec:
             )
         try:
             with Image.open(path) as image:
+                _validate_source(image, expected_format)
                 image.load()
-                if image.format != expected_format:
-                    raise UnsupportedImageFile(
-                        "the file content does not match its extension"
-                    )
-                if image.mode not in ("L", "RGB", "RGBA"):
-                    raise UnsupportedImageFile(
-                        "only 8-bit L, RGB, and RGBA images are supported"
-                    )
                 exif = image.getexif().tobytes()
                 icc_profile = image.info.get("icc_profile")
                 dpi = image.info.get("dpi")
@@ -206,14 +211,7 @@ class ImageFileCodec:
             if max_pixels < 1:
                 raise ValueError("preview pixel budget must be positive")
             with Image.open(path) as image:
-                if image.format != expected_format:
-                    raise UnsupportedImageFile(
-                        "the file content does not match its extension"
-                    )
-                if image.mode not in ("L", "RGB", "RGBA"):
-                    raise UnsupportedImageFile(
-                        "only 8-bit L, RGB, and RGBA images are supported"
-                    )
+                _validate_source(image, expected_format)
                 orientation = int(image.getexif().get(274, 1) or 1)
                 encoded_size = tuple(image.size)
                 source_size = (
@@ -260,15 +258,8 @@ class ImageFileCodec:
             )
         try:
             with Image.open(path) as image:
+                _validate_source(image, expected_format)
                 image.load()
-                if image.format != expected_format:
-                    raise UnsupportedImageFile(
-                        "the file content does not match its extension"
-                    )
-                if image.mode not in ("L", "RGB", "RGBA"):
-                    raise UnsupportedImageFile(
-                        "only 8-bit L, RGB, and RGBA images are supported"
-                    )
                 profile = _encoding_profile(path, image)
                 ImageOps.exif_transpose(image, in_place=True)
                 source_size = tuple(image.size)

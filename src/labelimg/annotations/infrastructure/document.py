@@ -1,7 +1,6 @@
 """Physical annotation document readers and writers."""
 
 from dataclasses import dataclass
-import math
 import os
 from xml.etree import ElementTree
 
@@ -10,7 +9,7 @@ from labelimg.platform.image_metadata import ImageMetadata
 
 from labelimg.annotations.infrastructure.formats.create_ml import CreateMLReader, CreateMLWriter
 from labelimg.annotations.infrastructure.formats.create_ml_collection import CreateMLAnnotationCollection
-from labelimg.annotations.infrastructure.formats.pascal_voc import PascalVocReader, PascalVocWriter
+from labelimg.annotations.infrastructure.formats.pascal_voc import PascalVocReader, PascalVocWriter, parse_voc
 from labelimg.annotations.domain.model import (
     AnnotationBox,
     AnnotationDocument as DomainAnnotationDocument,
@@ -23,6 +22,7 @@ from labelimg.annotations.infrastructure.formats.yolo import (
     YOLOWriter,
     YoloReader,
     decode_yolo_classes,
+    parse_yolo,
 )
 
 
@@ -38,13 +38,14 @@ class _LoadedAnnotation:
 class AnnotationDocument(DomainAnnotationDocument):
 
     @classmethod
-    def load(cls, annotation_path, image_path, image_data, *, yolo_classes=None):
+    def load(cls, annotation_path, image_path, image_data, *, yolo_classes=None, content=None):
         annotation_format = AnnotationFormat.from_path(annotation_path)
         try:
             loaded = _adapter_for(annotation_format).load(
                 os.fspath(annotation_path),
                 image_path,
                 image_data,
+                content=content,
                 **({"class_mapping": yolo_classes} if annotation_format is AnnotationFormat.YOLO else {}),
             )
         except Exception as error:
@@ -75,7 +76,7 @@ class AnnotationDocument(DomainAnnotationDocument):
             return _adapter_for(annotation_format).image_path_hint(
                 annotation_path
             )
-        except (OSError, ValueError, ElementTree.ParseError):
+        except (OSError, ValueError, LookupError, ElementTree.ParseError):
             return None
 
     @classmethod
@@ -87,8 +88,8 @@ class AnnotationDocument(DomainAnnotationDocument):
                 image_path,
                 image_data,
             )
-        except (AnnotationDocumentError, OSError, ValueError, KeyError):
-            return AnnotationStatus(False, False, False, frozenset())
+        except (AnnotationDocumentError, OSError, ValueError, KeyError, ElementTree.ParseError):
+            return AnnotationStatus(False, False, False, frozenset(), invalid=True)
 
     @classmethod
     def inspect_content(
@@ -102,28 +103,17 @@ class AnnotationDocument(DomainAnnotationDocument):
         annotation_format = AnnotationFormat.from_path(annotation_path)
         try:
             if annotation_format is AnnotationFormat.PASCAL_VOC:
-                root = ElementTree.fromstring(content)
-                review = root.attrib.get("verified")
-                labels = frozenset(
-                    value.strip()
-                    for value in (
-                        item.findtext("name", "")
-                        for item in root.findall("object")
-                    )
-                    if value.strip()
-                )
+                review, shapes = parse_voc(content)
                 return AnnotationStatus(
-                    bool(root.findall("object")),
-                    review == "yes",
-                    review == "no",
-                    labels,
+                    bool(shapes), review == "yes", review == "no",
+                    frozenset(label.strip() for label, _, _ in shapes),
                 )
             if annotation_format is AnnotationFormat.YOLO:
                 classes = (related_content or {}).get("classes.txt", b"")
                 return _inspect_yolo_content(content, classes)
             collection = CreateMLAnnotationCollection.read(
                 annotation_path,
-                content=content,
+                content=content, strict=True,
             )
             return AnnotationStatus(
                 collection.has_annotations,
@@ -139,7 +129,7 @@ class AnnotationDocument(DomainAnnotationDocument):
             KeyError,
             ElementTree.ParseError,
         ):
-            return AnnotationStatus(False, False, False, frozenset())
+            return AnnotationStatus(False, False, False, frozenset(), invalid=True)
 
 
     def save(self, annotation_path, annotation_format):
@@ -190,8 +180,8 @@ class _AnnotationFormatAdapter:
 
 
 class _PascalVocAdapter(_AnnotationFormatAdapter):
-    def load(self, annotation_path, image_path, image_data):
-        reader = PascalVocReader(annotation_path)
+    def load(self, annotation_path, image_path, image_data, *, content=None):
+        reader = PascalVocReader(annotation_path, content=content)
         return _loaded_from_reader(reader)
 
     def image_path_hint(self, annotation_path):
@@ -224,11 +214,11 @@ class _PascalVocAdapter(_AnnotationFormatAdapter):
 
 
 class _YoloAdapter(_AnnotationFormatAdapter):
-    def load(self, annotation_path, image_path, image_data, *, class_mapping=None):
+    def load(self, annotation_path, image_path, image_data, *, class_mapping=None, content=None):
         reader = YoloReader(
             annotation_path,
             _as_qimage(image_path, image_data),
-            class_mapping=class_mapping,
+            class_mapping=class_mapping, content=content,
         )
         return _loaded_from_reader(reader)
 
@@ -263,7 +253,7 @@ class _YoloAdapter(_AnnotationFormatAdapter):
             image_shape,
             local_img_path=document.image_path,
         )
-        _add_boxes(writer, document.boxes)
+        _add_boxes(writer, document.boxes, yolo=True)
         _set_writer_status(writer, document)
         writer.save(
             target_file=target_path,
@@ -278,10 +268,10 @@ class _YoloAdapter(_AnnotationFormatAdapter):
 
 
 class _CreateMLAdapter(_AnnotationFormatAdapter):
-    def load(self, annotation_path, image_path, image_data):
+    def load(self, annotation_path, image_path, image_data, *, content=None):
         reader = CreateMLReader(
             annotation_path,
-            os.fspath(image_path),
+            os.fspath(image_path), content=content,
         )
         return _loaded_from_reader(reader)
 
@@ -415,9 +405,11 @@ def _with_extension(path, extension):
     return path + extension
 
 
-def _points_to_bnd_box(points):
+def _points_to_bnd_box(points, *, yolo=False):
     x_values = [point[0] for point in points]
     y_values = [point[1] for point in points]
+    if yolo:
+        return min(x_values), min(y_values), max(x_values), max(y_values)
     return (
         max(1, int(min(x_values))),
         max(1, int(min(y_values))),
@@ -426,9 +418,9 @@ def _points_to_bnd_box(points):
     )
 
 
-def _add_boxes(writer, boxes):
+def _add_boxes(writer, boxes, *, yolo=False):
     for box in boxes:
-        x_min, y_min, x_max, y_max = _points_to_bnd_box(box.points)
+        x_min, y_min, x_max, y_max = _points_to_bnd_box(box.points, yolo=yolo)
         writer.add_bnd_box(
             x_min,
             y_min,
@@ -451,112 +443,27 @@ def _labels_in_order(labels):
 
 def _inspect_yolo(annotation_path):
     classes = resolve_yolo_classes(annotation_path, allow_missing=True).names
-    used_indexes = set()
-    has_annotations = False
-    verified = False
-    questioned = False
-    with open(annotation_path, "r", encoding="utf8") as annotation_file:
-        for line_number, line in enumerate(annotation_file, start=1):
-            fields = line.split()
-            if not fields:
-                continue
-            if line.lstrip().startswith("#"):
-                text = line.strip().casefold()
-                if text.startswith("# labelimg-review:"):
-                    state = text.partition(":")[2].strip()
-                    verified = state == "verified"
-                    questioned = state == "questioned"
-                continue
-            if len(fields) != 5:
-                raise ValueError(
-                    "Invalid YOLO annotation at line %d" % line_number
-                )
-            try:
-                class_index = int(fields[0])
-                x_center, y_center, width, height = (
-                    float(value) for value in fields[1:]
-                )
-            except ValueError as error:
-                raise ValueError(
-                    "Invalid YOLO annotation at line %d" % line_number
-                ) from error
-            coordinates = (x_center, y_center, width, height)
-            if (
-                class_index < 0
-                or class_index >= len(classes)
-                or not all(math.isfinite(value) for value in coordinates)
-                or not 0 <= x_center <= 1
-                or not 0 <= y_center <= 1
-                or not 0 < width <= 1
-                or not 0 < height <= 1
-            ):
-                raise ValueError(
-                    "Invalid YOLO annotation at line %d" % line_number
-                )
-            used_indexes.add(class_index)
-            has_annotations = True
-    return (
-        [
-            label
-            for index, label in enumerate(classes)
-            if index in used_indexes
-        ],
-        has_annotations,
-        verified,
-        questioned,
-    )
+    with open(annotation_path, "rb") as source:
+        status = _yolo_status(source.read(), classes)
+    return status.labels, status.has_annotations, status.verified, status.questioned
 
 
 def _inspect_yolo_content(annotation_content, classes_content):
-    classes = decode_yolo_classes(classes_content)
-    used_indexes = set()
-    has_annotations = False
-    verified = False
-    questioned = False
-    for line_number, line in enumerate(
-        annotation_content.decode("utf8").splitlines(), start=1
-    ):
-        fields = line.split()
-        if not fields:
-            continue
-        if line.lstrip().startswith("#"):
-            text = line.strip().casefold()
-            if text.startswith("# labelimg-review:"):
-                state = text.partition(":")[2].strip()
-                verified = state == "verified"
-                questioned = state == "questioned"
-            continue
-        if len(fields) != 5:
-            raise ValueError("Invalid YOLO annotation at line %d" % line_number)
-        class_index = int(fields[0])
-        coordinates = tuple(float(value) for value in fields[1:])
-        x_center, y_center, width, height = coordinates
-        if (
-            class_index < 0
-            or class_index >= len(classes)
-            or not all(math.isfinite(value) for value in coordinates)
-            or not 0 <= x_center <= 1
-            or not 0 <= y_center <= 1
-            or not 0 < width <= 1
-            or not 0 < height <= 1
-        ):
-            raise ValueError("Invalid YOLO annotation at line %d" % line_number)
-        used_indexes.add(class_index)
-        has_annotations = True
-    return AnnotationStatus(
-        has_annotations,
-        verified,
-        questioned,
-        frozenset(
-            label
-            for index, label in enumerate(classes)
-            if index in used_indexes
-        ),
-    )
+    return _yolo_status(annotation_content, decode_yolo_classes(classes_content))
+
+
+def _yolo_status(content, classes):
+    review, rows = parse_yolo(content)
+    labels = set()
+    for number, index, *_ in rows:
+        if index >= len(classes):
+            raise ValueError(f"Unknown YOLO class at line {number}")
+        labels.add(classes[index])
+    return AnnotationStatus(bool(rows), review == "verified", review == "questioned", frozenset(labels))
 
 
 def _inspect_create_ml(annotation_path):
-    collection = CreateMLAnnotationCollection.read(annotation_path)
+    collection = CreateMLAnnotationCollection.read(annotation_path, strict=True)
     return (
         _labels_in_order(collection.labels),
         collection.has_annotations,

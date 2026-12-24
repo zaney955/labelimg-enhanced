@@ -113,7 +113,10 @@ class LargeWorkspaceOpenTest(unittest.TestCase):
                 images.append(path)
                 records.append({
                     "image": name,
-                    "annotations": [{"label": "cat", "coordinates": {}}],
+                    "annotations": [{
+                        "label": "cat",
+                        "coordinates": {"x": 5, "y": 5, "width": 4, "height": 4},
+                    }],
                 })
             collection = os.path.join(directory, "annotations.json")
             with open(collection, "w", encoding="utf-8") as stream:

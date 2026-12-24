@@ -688,7 +688,7 @@ class MainWindow(
             self.paint_canvas()
             self.add_recent_file(self.file_path)
             self.toggle_actions(True)
-            self._activate_annotation_history()
+            self._activate_annotation_history(prepared_annotation)
             self.update_file_list_item_status(self.file_path)
             self.refresh_candidate_labels()
 
@@ -1041,7 +1041,7 @@ class MainWindow(
                 try:
                     self.clear_current_labels()
                     self.load_annotation_document(loaded.document)
-                    self._rebase_current_history(view.current_target)
+                    self._rebase_current_history(view.current_target, loaded)
                 except Exception as commit_error:
                     try:
                         self.annotation_scene.project(
@@ -1301,7 +1301,7 @@ class MainWindow(
             else:
                 self.canvas.verified = False
                 self.canvas.questioned = False
-            self._activate_annotation_history()
+            self._activate_annotation_history(loaded)
         self.refresh_candidate_labels()
         self.refresh_file_list_statuses()
         self._sync_annotation_directory_ui()
@@ -1358,7 +1358,7 @@ class MainWindow(
             else:
                 self.canvas.verified = False
                 self.canvas.questioned = False
-            self._activate_annotation_history()
+            self._activate_annotation_history(loaded)
         self.refresh_candidate_labels()
         self.refresh_file_list_statuses()
         self._sync_annotation_directory_ui()
@@ -2030,12 +2030,13 @@ class MainWindow(
         )
         return True
 
-    def _save_history_views(self, views):
-        views = tuple(views)
+    def _resolve_history_targets(self, views):
         targets = {}
         for view in views:
-            target = view.current_target
-            if target and self.annotation_workspace.needs_target_selection(view.image_key, target):
+            target = view.current_target or self.annotation_workspace.entry(view.image_key).path_for(
+                self.annotation_format
+            )
+            if self.annotation_workspace.needs_target_selection(view.image_key, target):
                 if view.image_key == self.file_path:
                     selected = self.save_file_dialog()
                 else:
@@ -2052,6 +2053,12 @@ class MainWindow(
         for image_key, target in targets.items():
             self.annotation_editing.set_target(image_key, target)
             self.annotation_workspace.confirm_save_target(image_key, target, AnnotationFormat.from_path(target))
+        return True
+
+    def _save_history_views(self, views):
+        views = tuple(views)
+        if not self._resolve_history_targets(views):
+            return None
         with self._suspend_annotation_watches():
             outcome = self.annotation_persistence.save_many(
                 (view.image_key for view in views),

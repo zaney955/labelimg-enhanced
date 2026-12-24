@@ -2,7 +2,8 @@
 # -*- coding: utf8 -*-
 from xml.etree import ElementTree
 from xml.etree.ElementTree import Element, SubElement
-from lxml import etree
+import os
+import math
 from labelimg.platform.text import native_text
 
 
@@ -25,12 +26,8 @@ class PascalVocWriter:
         """
             Return a pretty-printed XML string for the Element.
         """
-        rough_string = ElementTree.tostring(elem, 'utf8')
-        root = etree.fromstring(rough_string)
-        return etree.tostring(root, pretty_print=True, encoding=ENCODE_METHOD).replace("  ".encode(), "\t".encode())
-        # minidom does not support UTF-8
-        # reparsed = minidom.parseString(rough_string)
-        # return reparsed.toprettyxml(indent="\t", encoding=ENCODE_METHOD)
+        ElementTree.indent(elem, space="\t")
+        return ElementTree.tostring(elem, encoding=ENCODE_METHOD) + b"\n"
 
     def gen_xml(self):
         """
@@ -112,57 +109,58 @@ class PascalVocWriter:
     def save(self, target_file=None):
         root = self.gen_xml()
         self.append_objects(root)
-        out_file = None
-        if target_file is None:
-            out_file = open(
-                self.filename + XML_EXT, 'w', encoding=ENCODE_METHOD)
-        else:
-            out_file = open(target_file, 'w', encoding=ENCODE_METHOD)
+        content = self.prettify(root)
+        with open(target_file or self.filename + XML_EXT, "wb") as stream:
+            stream.write(content)
 
-        prettify_result = self.prettify(root)
-        out_file.write(prettify_result.decode('utf8'))
-        out_file.close()
+
+def parse_voc(content):
+    """Validate all objects before exposing the document to any consumer."""
+    try:
+        root = ElementTree.fromstring(content)
+    except LookupError as error:
+        raise ValueError(str(error)) from error
+    if root.tag != "annotation":
+        raise ValueError("Pascal VOC root element must be annotation")
+    shapes = []
+    for index, obj in enumerate(root.findall("object"), start=1):
+        field = "name"
+        try:
+            label = obj.findtext(field, "")
+            if not label.strip():
+                raise ValueError("empty label")
+            field = "difficult"
+            flag = int(obj.findtext(field, "0"))
+            if flag not in (0, 1):
+                raise ValueError("expected 0 or 1")
+            coordinates = []
+            for field in ("xmin", "ymin", "xmax", "ymax"):
+                value = float(obj.findtext("bndbox/" + field, ""))
+                if not math.isfinite(value):
+                    raise ValueError("non-finite coordinate")
+                coordinates.append(int(value))
+            left, top, right, bottom = coordinates
+            field = "bndbox"
+            if right < left or bottom < top:
+                raise ValueError("inverted box")
+        except ValueError as error:
+            raise ValueError(f"Pascal VOC object {index}, {field}: {error}") from error
+        points = [(left, top), (right, top), (right, bottom), (left, bottom)]
+        shapes.append((label, points, bool(flag)))
+    return root.attrib.get("verified"), shapes
 
 
 class PascalVocReader:
-
-    def __init__(self, file_path):
-        # shapes type:
-        # [label, [(x1,y1), (x2,y2), (x3,y3), (x4,y4)], difficult]
-        self.shapes = []
-        self.file_path = file_path
-        self.verified = False
-        self.questioned = False
-        try:
-            self.parse_xml()
-        except:
-            pass
+    def __init__(self, file_path, *, content=None):
+        self.file_path = os.fspath(file_path)
+        if not self.file_path.lower().endswith(XML_EXT):
+            raise ValueError("Unsupported file format")
+        if content is None:
+            with open(file_path, "rb") as source:
+                content = source.read()
+        review, self.shapes = parse_voc(content)
+        self.verified = review == "yes"
+        self.questioned = review == "no"
 
     def get_shapes(self):
         return self.shapes
-
-    def add_shape(self, label, bnd_box, difficult):
-        x_min = int(float(bnd_box.find('xmin').text))
-        y_min = int(float(bnd_box.find('ymin').text))
-        x_max = int(float(bnd_box.find('xmax').text))
-        y_max = int(float(bnd_box.find('ymax').text))
-        points = [(x_min, y_min), (x_max, y_min), (x_max, y_max), (x_min, y_max)]
-        self.shapes.append((label, points, difficult))
-
-    def parse_xml(self):
-        assert self.file_path.endswith(XML_EXT), "Unsupported file format"
-        parser = etree.XMLParser(encoding=ENCODE_METHOD)
-        xml_tree = ElementTree.parse(self.file_path, parser=parser).getroot()
-        verified = xml_tree.attrib.get('verified')
-        self.verified = verified == 'yes'
-        self.questioned = verified == 'no'
-
-        for object_iter in xml_tree.findall('object'):
-            bnd_box = object_iter.find("bndbox")
-            label = object_iter.find('name').text
-            # Add chris
-            difficult = False
-            if object_iter.find('difficult') is not None:
-                difficult = bool(int(object_iter.find('difficult').text))
-            self.add_shape(label, bnd_box, difficult)
-        return True

@@ -46,7 +46,7 @@ class CreateMLWriter:
 
 
 class CreateMLReader:
-    def __init__(self, json_path, file_path):
+    def __init__(self, json_path, file_path, *, content=None):
         self.json_path = json_path
         self.shapes = []
         self.verified = False
@@ -54,12 +54,13 @@ class CreateMLReader:
         self.filename = os.path.basename(file_path)
         self.file_path = os.fspath(file_path)
         self.record_name = None
-        self.parse_json()
+        self.parse_json(content)
 
-    def parse_json(self):
+    def parse_json(self, content=None):
         collection = CreateMLAnnotationCollection.read(
             self.json_path,
             strict=True,
+            **({"content": content} if content is not None else {}),
         )
         self.verified = False
         self.questioned = False

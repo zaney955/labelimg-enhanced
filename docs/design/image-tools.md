@@ -144,7 +144,7 @@ Repair uses Telea inpainting with a default radius of 3. Advanced controls expos
 
 ## Supported files and metadata
 
-Supported input is 8-bit JPEG, PNG, or BMP, including RGB, grayscale, and applicable alpha-bearing content. Unsupported formats and bit depths are reported before commit and remain unchanged.
+Supported input is 8-bit JPEG, single-frame PNG, or BMP, including RGB, grayscale, and applicable alpha-bearing content. Inspection, preview, loading and transformation check PNG bit depth in the original IHDR and verify the frame count before decoding pixels. This also covers 16-bit RGB and RGBA files that the decoder would otherwise present as 8-bit images. Unsupported formats and bit depths are reported before commit and remain unchanged.
 
 Pixel-only output retains the source path, filename, format, pixel dimensions, orientation behavior, alpha channel where applicable, and valid EXIF, ICC, and DPI metadata. Geometry-changing output retains the same compatible identity and metadata while replacing pixel dimensions with the explicit tool result. JPEG encoding reuses the source quantization and subsampling characteristics when available. An image that has no selected repair region is never re-encoded.
 

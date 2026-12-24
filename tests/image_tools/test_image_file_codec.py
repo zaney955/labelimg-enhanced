@@ -25,6 +25,24 @@ class ImageFileCodecTest(unittest.TestCase):
     def path(self, name):
         return os.path.join(self.temporary.name, name)
 
+    def test_all_entry_points_reject_color_16_bit_and_multiframe_png(self):
+        import cv2
+        path = self.path("source.png")
+        for channels in (3, 4, None):
+            if channels:
+                data = np.full((8, 12, channels), 30567, dtype=np.uint16)
+                with open(path, "wb") as stream:
+                    stream.write(cv2.imencode(".png", data)[1].tobytes())
+            else:
+                Image.new("RGB", (12, 8), "red").save(
+                    path, save_all=True, append_images=[Image.new("RGB", (12, 8), "blue")]
+                )
+            for operation in (self.codec.inspect, self.codec.load, self.codec.load_preview,
+                              lambda p: self.codec.transform(p, "rotate-clockwise")):
+                with self.subTest(channels=channels, operation=operation):
+                    with self.assertRaises(UnsupportedImageFile):
+                        operation(path)
+
     def test_jpeg_round_trip_preserves_dimensions_exif_icc_and_dpi(self):
         path = self.path("source.jpg")
         image = Image.new("RGB", (64, 48), (100, 110, 120))

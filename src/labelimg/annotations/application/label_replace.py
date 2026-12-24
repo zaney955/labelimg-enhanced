@@ -7,35 +7,14 @@ classes, including annotations outside the chosen target set.
 from collections import defaultdict
 from dataclasses import dataclass, replace
 import os
-import tempfile
-import time
 
 from labelimg.annotations.domain.model import AnnotationBox, AnnotationFormat
 from labelimg.annotations.infrastructure.document import AnnotationDocument
 from labelimg.annotations.infrastructure.storage import (
-    AnnotationStorageConflict, fingerprint_path,
+    AnnotationStorageConflict, fingerprint_path, restore_resources, track_publications,
 )
 from labelimg.annotations.application.yolo_vocabulary import plan_yolo_vocabulary, shared_yolo_classes_path
-from labelimg.platform.recovery import RecoveryConflict, RecoveryError
-
-
-_REPLACE_RETRY_DELAYS = (0.05, 0.10, 0.20, 0.40)
-
-
-def _replace_with_retry(source, target):
-    """Retry transient Windows sharing failures around atomic replacement."""
-    for delay in (*_REPLACE_RETRY_DELAYS, None):
-        try:
-            os.replace(source, target)
-            return
-        except OSError as error:
-            transient = (
-                isinstance(error, PermissionError)
-                or getattr(error, 'winerror', None) in (5, 32, 33)
-            )
-            if delay is None or not transient:
-                raise
-            time.sleep(delay)
+from labelimg.platform.recovery import RecoveryConflict
 
 
 @dataclass(frozen=True)
@@ -159,6 +138,8 @@ class LabelReplacementTransaction:
             # for the entire dataset. Writers read verified images on demand.
             document = replace(document, image_data=None)
             target = target or self._workspace.entry(image_path).path_for(default_format)
+            if self._workspace.needs_target_selection(image_path, target):
+                raise LabelReplacementConflict("targetChanged", image_path)
             annotation_format = AnnotationFormat.from_path(target)
             resources = self._workspace.resources_for(annotation_format, target)
             # Fingerprint before the preview is presented. Recheck before any
@@ -202,14 +183,27 @@ class LabelReplacementTransaction:
                     writable.add(os.path.join(os.path.dirname(item.target), 'classes.txt'))
                     writable.add(shared_yolo_classes_path(item.target, self._workspace.save_dir, self._workspace.image_dir))
             before = tuple((path, self._read_bytes(path)) for path in resources if path in writable)
-            try:
-                self._write(plan.items)
-            except Exception:
-                self._restore(before, plan.fingerprints)
-                self._refresh(plan.items)
-                raise
-            fingerprints = tuple((path, fingerprint_path(path)) for path in resources)
+            with track_publications() as published:
+                try:
+                    self._write(plan.items)
+                    fingerprints = tuple(
+                        (path, published.get(path, prior)) for path, prior in plan.fingerprints
+                    )
+                    self._verify_fingerprints(fingerprints)
+                except Exception:
+                    originals = tuple((path, data) for path, data in before if path in published)
+                    try:
+                        self._restore(originals, plan.fingerprints, only_if=published)
+                    finally:
+                        # Keep the original baseline for resources changed by
+                        # others. A later save must still report that conflict.
+                        prior = dict(plan.fingerprints)
+                        for path, _ in originals:
+                            if fingerprint_path(path) == prior[path]:
+                                self._workspace.refresh_resource(path)
+                    raise
             self._persistence.propagate_resource_fingerprints(fingerprints)
+            identities = dict(fingerprints)
             updates = []
             for item in plan.items:
                 snapshot = None
@@ -219,7 +213,7 @@ class LabelReplacementTransaction:
                         for box in item.view.snapshot.boxes
                     ))
                     self._persistence.release(item.view)
-                    self._editing.rebase_image(item.image_path, snapshot, self._baseline(item.target))
+                    self._editing.rebase_image(item.image_path, snapshot, self._baseline(item.target, identities))
                 updates.append(LabelReplacementUpdate(item.image_path, item.after, snapshot))
             changed = tuple((path, content) for path, content in before if self._read_bytes(path) != content)
             changed_paths = {path for path, _content in changed}
@@ -255,11 +249,19 @@ class LabelReplacementTransaction:
                 if shared.intersection(self._persistence.resource_keys_for(view)):
                     raise LabelReplacementConflict('sharedUnsaved', view.image_key)
             after = tuple((path, self._read_bytes(path)) for path in resources)
+            restored = {}
             try:
-                self._restore(record.original_contents, record.plan.fingerprints)
+                self._restore(
+                    record.original_contents, record.plan.fingerprints,
+                    only_if=dict(record.result_fingerprints), restored=restored,
+                )
             except Exception:
-                self._restore(after, record.result_fingerprints)
-                self._refresh(record.plan.items)
+                self._restore(
+                    ((path, data) for path, data in after if path in restored),
+                    record.result_fingerprints, only_if=restored,
+                )
+                for path in restored:
+                    self._workspace.refresh_resource(path)
                 raise
             updates = []
             for item in record.plan.items:
@@ -299,9 +301,12 @@ class LabelReplacementTransaction:
         for target, documents in collections.items():
             self._workspace.save_createml_batch(tuple((0, document) for document in documents), target)
 
-    def _baseline(self, target):
+    def _baseline(self, target, identities=None):
         resources = self._workspace.resources_for(AnnotationFormat.from_path(target), target)
-        return target, tuple((path, fingerprint_path(path)) for path in resources)
+        return target, tuple(
+            (path, identities[path] if identities is not None else fingerprint_path(path))
+            for path in resources
+        )
 
     def _refresh(self, items):
         resources = set()
@@ -332,28 +337,4 @@ class LabelReplacementTransaction:
         except FileNotFoundError:
             return None
 
-    @staticmethod
-    def _restore(contents, fingerprints=()):
-        expected = dict(fingerprints)
-        errors = []
-        for path, content in contents:
-            try:
-                if content is None:
-                    if os.path.exists(path):
-                        os.remove(path)
-                    continue
-                descriptor, staged = tempfile.mkstemp(prefix='.labelimg-relabel-', dir=os.path.dirname(path))
-                try:
-                    with os.fdopen(descriptor, 'wb') as output:
-                        output.write(content)
-                    _replace_with_retry(staged, path)
-                    prior = expected.get(path)
-                    if prior is not None and prior.exists:
-                        os.utime(path, ns=(os.stat(path).st_atime_ns, prior.modified_ns))
-                finally:
-                    if os.path.exists(staged):
-                        os.remove(staged)
-            except Exception as error:
-                errors.append("%s: %s" % (path, error))
-        if errors:
-            raise RecoveryError("Label replacement rollback failed: %s" % "; ".join(errors))
+    _restore = staticmethod(restore_resources)
