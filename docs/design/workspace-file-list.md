@@ -42,7 +42,9 @@ Saving without boxes and without review state removes or avoids an empty Pascal 
 
 ## Order, search, and filters
 
-The chosen file-name, image-modification-time, annotation-state, or review-state ordering and direction produce one stable workspace sequence used by rows, visible navigation, and ordered batch commands. Relative directories remain natural-order batches, with natural filename order within each batch. Incremental state updates do not reorder rows.
+The chosen file-name, image-modification-time, annotation-state, or review-state ordering and direction produce one workspace sequence used by rows, visible navigation, and ordered batch commands. Relative directories remain natural-order batches, with natural filename order within each batch.
+
+Annotation-state sorting groups images when the directory index is ready. Adding or removing boxes, undoing, redoing, and saving update badges and filter matches immediately while keeping the browsing order. Previous and Next follow that order even if the current image stops matching a filter. Selecting Annotation State again, changing direction, or rebuilding the list on a directory refresh groups images by their latest state.
 
 Search is a session-only, case-insensitive literal substring of the complete filename, including extension, or separator-normalized relative display path. It combines with category, annotation, review, persistence-alert, and image-quality filters using AND. It does not use regular expressions, wildcards, fuzzy or Pinyin matching, image content, or external directories.
 

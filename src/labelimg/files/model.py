@@ -146,7 +146,7 @@ class FileListProjection:
                 return -comparison if query.descending else comparison
             return path_compare(left, right)
 
-        if presorted and query.sort_key == "name" and not query.descending:
+        if presorted:
             ordered = tuple(by_path)
         elif query.sort_key == "name":
             ordered = tuple(sorted(

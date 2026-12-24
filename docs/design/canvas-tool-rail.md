@@ -111,7 +111,9 @@ Zoom is view state. It does not change image dimensions, annotation geometry, or
 
 `100%` means one image pixel per logical screen pixel. Fit to Window shows the complete image without enlarging a small image beyond `100%`; fit commands report their actual native-pixel-relative scale. The logarithmic slider has nominal bounds of `1%`–`600%`, with safe per-image bounds expanded for exact Fit to Window, Fit to Width, and retained manual scales. That active range applies to every manual zoom input. Zoom remains inactive without an image.
 
-All standard incremental zoom commands multiply or divide by `1.10` and snap to `100%` for one step when crossing it. High-precision wheel deltas retain proportional continuous scaling. Ordinary wheel scrolls vertically, Shift+wheel scrolls horizontally, and any gesture containing Ctrl zooms; Ctrl takes precedence over other modifiers.
+All standard incremental zoom commands multiply or divide by `1.10` and snap to `100%` for one step when crossing it. High-precision wheel deltas retain proportional continuous scaling. On the canvas, the mouse wheel zooms around the pointer without a modifier. Ctrl+wheel still zooms and takes precedence over other modifiers. Alt+wheel scrolls vertically and Shift+wheel scrolls horizontally. Zoom gestures are ignored while a mouse button is held.
+
+Qt on Windows can report Alt+wheel on the horizontal axis. The canvas accepts either axis for this gesture and scrolls vertically only, including for pixel deltas.
 
 Cursor-anchored zoom keeps the same image point at the same viewport position, using the nearest image-boundary point when the pointer lies outside the image. Exact anchoring takes priority over automatic centering even when the scaled image fits inside the viewport. Image search uses `Ctrl+F`; Canvas Fit to Window uses `Ctrl+Alt+0`. Canvas zoom in/out use `Ctrl+Alt+=` / `Ctrl+Alt+-`; `Ctrl+1` retains actual size and `Ctrl+Shift+F` retains fit width. [Interface zoom](ui-scaling.md) owns `Ctrl+=`, `Ctrl+-`, and `Ctrl+0`. The bar's controls and percentage continue to target Canvas zoom exclusively; their chrome follows interface zoom.
 

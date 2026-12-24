@@ -17,7 +17,7 @@ from labelimg.ui.menu import Menu as QMenu
 
 from labelimg.annotations.domain.model import AnnotationFormat
 from labelimg.localization.runtime import language_changed, tr
-from labelimg.ui.actions import format_action_tooltip, new_icon
+from labelimg.ui.actions import format_action_tooltip, format_shortcut, new_icon
 from labelimg.ui.metrics import dp, scaled_size, scale_changed
 
 
@@ -539,6 +539,12 @@ class ZoomControl(QFrame):
 
     def retranslate_ui(self, _language=None):
         title = tr("zoom.level")
+        self.setWhatsThis(tr(
+            "zoom.help",
+            keyboard=" / ".join(format_shortcut(key) for key in ("Ctrl+Alt+=", "Ctrl+Alt+-")),
+            alt_wheel=tr("shortcuts.keys.altWheel"),
+            shift_wheel=tr("shortcuts.keys.shiftWheel"),
+        ))
         self.setToolTip(title)
         self.setAccessibleName(title)
         self.slider.setAccessibleName(title)

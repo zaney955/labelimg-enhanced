@@ -132,6 +132,12 @@ class HelpDialogTest(unittest.TestCase):
         ))
         self.assertTrue(any(
             row.keys == "Mouse wheel"
+            and row.action == "Zoom canvas"
+            and "fixed" in row.explanation
+            for row in rows
+        ))
+        self.assertTrue(any(
+            row.keys == "Alt+Mouse wheel"
             and row.action == "Scroll canvas vertically"
             for row in rows
         ))

@@ -120,6 +120,7 @@ def build_file_panel(w, settings):
     location.addWidget(w.annotation_target_label)
     controls.addWidget(location_card)
     w.file_list_controls.viewChanged.connect(w.apply_file_list_view)
+    w.file_list_controls.sortRequested.connect(partial(w.apply_file_list_view, resort=True))
     w.file_list_controls.openFirstSearchResultRequested.connect(
         w.open_first_image_search_result
     )

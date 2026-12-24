@@ -2072,7 +2072,10 @@ class Canvas(QWidget):
             v_delta = pixel_delta.y()
 
         mods = ev.modifiers()
-        if mods & Qt.ControlModifier and v_delta:
+        # Qt on Windows reports Alt + vertical wheel on the horizontal axis.
+        if mods & Qt.AltModifier:
+            v_delta, h_delta = v_delta or h_delta, 0
+        if v_delta and (mods == Qt.NoModifier or mods & Qt.ControlModifier):
             if ev.buttons() == Qt.NoButton:
                 units = float(v_delta) / 120.0
                 self.zoomRequest.emit(units, QPointF(ev.pos()))

@@ -31,6 +31,7 @@ def wheel_event(
     *,
     pixel=0,
     angle=120,
+    horizontal=False,
     modifiers=Qt.NoModifier,
     buttons=Qt.NoButton,
     position=QPointF(20, 30),
@@ -38,8 +39,8 @@ def wheel_event(
     return QWheelEvent(
         QPointF(position),
         QPointF(position),
-        QPoint(0, pixel),
-        QPoint(0, angle),
+        QPoint(pixel, 0) if horizontal else QPoint(0, pixel),
+        QPoint(angle, 0) if horizontal else QPoint(0, angle),
         buttons,
         modifiers,
         Qt.NoScrollPhase,
@@ -65,8 +66,10 @@ class CanvasWheelRoutingTest(unittest.TestCase):
             lambda units, position: self.zooms.append((units, position))
         )
 
-    def test_plain_shift_and_control_wheels_have_distinct_routes(self):
+    def test_plain_and_control_zoom_while_alt_and_shift_scroll(self):
         self.canvas.wheelEvent(wheel_event())
+        self.canvas.wheelEvent(wheel_event(modifiers=Qt.ControlModifier))
+        self.canvas.wheelEvent(wheel_event(modifiers=Qt.AltModifier))
         self.canvas.wheelEvent(wheel_event(modifiers=Qt.ShiftModifier))
         self.canvas.wheelEvent(wheel_event(
             modifiers=Qt.ControlModifier | Qt.ShiftModifier,
@@ -74,17 +77,16 @@ class CanvasWheelRoutingTest(unittest.TestCase):
 
         self.assertEqual(self.scrolls[0], (120.0, Qt.Vertical, False))
         self.assertEqual(self.scrolls[1], (120.0, Qt.Horizontal, False))
-        self.assertEqual(len(self.zooms), 1)
-        self.assertAlmostEqual(self.zooms[0][0], 1.0)
-        self.assertEqual(self.zooms[0][1], QPointF(20, 30))
+        self.assertEqual(self.zooms, [(1.0, QPointF(20, 30))] * 3)
 
     def test_pixel_delta_is_continuous_and_dragging_blocks_zoom(self):
         self.canvas.wheelEvent(wheel_event(pixel=24, angle=0))
         self.canvas.wheelEvent(wheel_event(
             pixel=24,
             angle=0,
-            modifiers=Qt.ControlModifier,
+            modifiers=Qt.AltModifier,
         ))
+        self.canvas.wheelEvent(wheel_event(buttons=Qt.LeftButton))
         self.canvas.wheelEvent(wheel_event(
             modifiers=Qt.ControlModifier,
             buttons=Qt.LeftButton,
@@ -331,6 +333,26 @@ class WorkbenchZoomTest(unittest.TestCase):
         QTest.keyClick(self.window, Qt.Key_1, Qt.ControlModifier)
         self.assertAlmostEqual(self.window.zoom_widget.value(), 100.0)
 
+    def test_alt_wheel_moves_only_vertical_bar_even_with_windows_horizontal_delta(self):
+        self.load_image(1600, 1200)
+        self.window.set_zoom(100)
+        self.app.processEvents()
+        area = self.window.scroll_area
+        x, y = area.horizontalScrollBar(), area.verticalScrollBar()
+        for horizontal in (True, False):
+            for angle, pixel in ((120, 0), (-120, 0), (0, 24), (0, -24)):
+                with self.subTest(horizontal=horizontal, angle=angle, pixel=pixel):
+                    x.setValue(200)
+                    y.setValue(200)
+                    QApplication.sendEvent(self.window.canvas, wheel_event(
+                        modifiers=Qt.AltModifier, horizontal=horizontal,
+                        angle=angle, pixel=pixel,
+                    ))
+                    self.assertEqual(x.value(), 200)
+                    movement = pixel or angle // 120 * y.singleStep()
+                    self.assertEqual(y.value(), 200 - movement)
+                    self.assertAlmostEqual(self.window.zoom_widget.value(), 100.0)
+
     def test_canvas_and_control_wheels_share_ten_percent_curve(self):
         self.load_image(100, 100)
         self.window.set_zoom(100)
@@ -340,11 +362,15 @@ class WorkbenchZoomTest(unittest.TestCase):
             self.window.canvas,
             wheel_event(
                 angle=120,
-                modifiers=Qt.ControlModifier,
                 position=canvas_point,
             ),
         )
         self.assertAlmostEqual(self.window.zoom_widget.value(), 110.0)
+        QApplication.sendEvent(
+            self.window.canvas,
+            wheel_event(angle=-120, position=canvas_point),
+        )
+        self.assertAlmostEqual(self.window.zoom_widget.value(), 100.0)
 
         self.window.set_zoom(100)
         QApplication.sendEvent(
@@ -491,7 +517,7 @@ class WorkbenchZoomTest(unittest.TestCase):
                     if inside else "X: —  Y: —")
         self.assertEqual(self.window.label_coordinates.text(), expected)
 
-    def test_repeated_ctrl_wheel_round_trip_does_not_drift(self):
+    def test_repeated_plain_wheel_round_trip_does_not_drift(self):
         self.load_image(1600, 1200)
         self.window.set_zoom(100)
         self.app.processEvents()
@@ -510,7 +536,6 @@ class WorkbenchZoomTest(unittest.TestCase):
                 self.window.canvas,
                 wheel_event(
                     angle=angle,
-                    modifiers=Qt.ControlModifier,
                     position=canvas_point,
                 ),
             )

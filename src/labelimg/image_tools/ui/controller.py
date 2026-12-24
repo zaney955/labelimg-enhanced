@@ -207,7 +207,9 @@ class ImageToolsActionsMixin:
                 if interrupted_index:
                     self.refresh_file_list_statuses()
                 else:
-                    self.update_file_list_item_status(self.file_path)
+                    self.update_file_list_item_status(self.file_path, refresh_view=False)
+                    # A committed crop can remove all boxes from the rewritten image.
+                    self.apply_file_list_view(resort=request.direction == 'crop')
                 self.actions.undoImageProcessing.setEnabled(True)
                 self._sync_annotation_history_ui()
 

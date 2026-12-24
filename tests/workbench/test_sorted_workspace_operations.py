@@ -14,6 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtCore import QEvent, QThread, Qt
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen
+from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox
 
 from labelimg.annotations import AnnotationWorkspace
@@ -163,9 +164,9 @@ class SortedWorkspaceOperationsTest(unittest.TestCase):
         # Python's stable sort keeps filename order inside equal-state groups.
         return sorted(paths, key=primary, reverse=self.descending)
 
-    def assert_consistent(self, live_states=None):
+    def assert_consistent(self, live_states=None, *, order=None):
         window = self.window
-        expected = self.expected_order(live_states)
+        expected = self.expected_order(live_states) if order is None else order
         self.assertEqual(window.m_img_list, expected)
         self.assertEqual(window.img_count, len(expected))
         self.assertEqual(window.file_list_widget.count(), len(expected))
@@ -305,38 +306,69 @@ class SortedWorkspaceOperationsTest(unittest.TestCase):
         ):
             self.window._confirm_file_recovery(entry.entry_id)
 
-    def assert_next_previous_keep_identity(self):
+    def assert_next_previous_keep_identity(self, *, order=None):
         current = self.window.file_path
         visible = self.window.visible_file_paths()
         if current in visible and visible.index(current) + 1 < len(visible):
             target = visible[visible.index(current) + 1]
             self.window.open_next_image()
             self.assertEqual(self.window.file_path, target)
-            self.assert_consistent()
+            self.assert_consistent(order=order)
             self.window.open_prev_image()
             self.assertEqual(self.window.file_path, current)
-            self.assert_consistent()
+            self.assert_consistent(order=order)
+
+    def test_annotation_sort_keeps_next_unannotated_until_explicit_resort(self):
+        for descending in (False, True):
+            with self.subTest(descending=descending), self.workspace("annotation", descending) as window:
+                window.show()
+                window.activateWindow()
+                self.app.processEvents()
+                order = self.expected_order()
+                first, second, third = [p for p in order if self.disk_state(p)[0] == "unannotated"]
+                window.open_file_list_path(first)
+                window.auto_saving.setChecked(True)
+                window.annotation_clipboard = [("added", ((2, 2), (12, 2), (12, 10), (2, 10)), False)]
+                controls = window.file_list_controls
+                for current, following in ((first, second), (second, third)):
+                    window.paste_copied_bounding_boxes()
+                    self.assert_consistent({current: ("annotated", "unreviewed")}, order=order)
+                    if current == second:
+                        controls._set_filter("unannotated", "all", "all")
+                        self.assertEqual(window.visible_file_paths(), [third])
+                    window.canvas.setFocus()
+                    QTest.keyClick(window.canvas, Qt.Key_D)
+                    self.assertEqual(window.file_path, following)
+                    self.assertEqual(self.disk_state(current)[0], "annotated")
+                    self.assert_consistent(order=order)
+                controls.clear_all_conditions()
+                self.assertEqual(window.visible_file_paths(), order)
+                controls.sort_actions["annotation"].trigger()
+                self.assertNotEqual(window.m_img_list, order)
+                self.assertEqual(window.file_path, third)
+                self.assert_consistent()
 
     def test_annotation_undo_redo_and_save_in_every_sort_direction(self):
         for sort, descending in SORTS:
             with self.subTest(sort=sort, descending=descending):
                 with self.workspace(sort, descending) as window:
+                    order = self.expected_order() if sort == "annotation" else None
                     path = str(self.images / "image0.png")
                     window.open_file_list_path(path)
                     window.auto_saving.setChecked(False)
                     window.annotation_clipboard = [("added", ((2, 2), (12, 2), (12, 10), (2, 10)), False)]
                     window.paste_copied_bounding_boxes()
                     self.assertEqual(len(window.canvas.shapes), 1)
-                    self.assert_consistent({path: ("annotated", "unreviewed")})
+                    self.assert_consistent({path: ("annotated", "unreviewed")}, order=order)
                     window.undo_annotation()
                     self.assertEqual(len(window.canvas.shapes), 0)
                     self.assert_consistent()
                     window.redo_annotation()
                     self.assertEqual(len(window.canvas.shapes), 1)
-                    self.assert_consistent({path: ("annotated", "unreviewed")})
+                    self.assert_consistent({path: ("annotated", "unreviewed")}, order=order)
                     self.assertTrue(window.save_current_annotations_directly())
-                    self.assert_consistent()
-                    self.assert_next_previous_keep_identity()
+                    self.assert_consistent(order=order)
+                    self.assert_next_previous_keep_identity(order=order)
                     window.undo_annotation()
                     self.assert_consistent({path: ("unannotated", "unreviewed")})
                     self.assertTrue(window.save_current_annotations_directly())
@@ -738,6 +770,7 @@ class SortedWorkspaceOperationsTest(unittest.TestCase):
         for sort, descending in SORTS:
             with self.subTest(sort=sort, descending=descending):
                 with self.workspace(sort, descending) as window:
+                    order = self.expected_order() if sort == "annotation" else None
                     current = str(self.images / "image1.png")
                     window.open_file_list_path(current)
                     window.auto_saving.setChecked(False)
@@ -751,15 +784,15 @@ class SortedWorkspaceOperationsTest(unittest.TestCase):
                     self.assertEqual(len(window.canvas.shapes), 2)
                     window.delete_annotation_shapes(tuple(window.canvas.shapes))
                     self.assertEqual(len(window.canvas.shapes), 0)
-                    self.assert_consistent({current: ("unannotated", "verified")})
+                    self.assert_consistent({current: ("unannotated", "verified")}, order=order)
                     window.undo_annotation()
                     self.assertEqual(len(window.canvas.shapes), 2)
                     self.assert_consistent()
                     window.redo_annotation()
                     self.assertEqual(len(window.canvas.shapes), 0)
-                    self.assert_consistent({current: ("unannotated", "verified")})
+                    self.assert_consistent({current: ("unannotated", "verified")}, order=order)
                     self.assertTrue(window.save_current_annotations_directly())
-                    self.assert_consistent()
+                    self.assert_consistent(order=order)
 
     def test_quality_check_and_clear_preserve_identity_and_files_in_every_sort_direction(self):
         for sort, descending in SORTS:

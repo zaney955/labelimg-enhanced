@@ -235,7 +235,7 @@ class FileActionsMixin(ProgressiveImageActions):
             self.canvas.setFocus(Qt.ShortcutFocusReason)
 
 
-    def apply_file_list_view(self, scroll_current=True):
+    def apply_file_list_view(self, scroll_current=True, *, resort=False):
         if not hasattr(self, 'file_list_controls'):
             return
         state = self.file_list_controls.state
@@ -271,15 +271,17 @@ class FileActionsMixin(ProgressiveImageActions):
         }
         previous_projection = getattr(self, '_file_list_projection', None)
         include_advanced_filters = self.file_list_controls.index_complete
-        presorted = bool(
-            state.sort_key == 'name'
-            and not state.descending
-            and (
-                previous_projection is None
-                or (previous_projection.query.sort_key == state.sort_key
-                    and previous_projection.query.descending == state.descending)
-            )
+        same_sort = (
+            previous_projection is not None
+            and previous_projection.query.sort_key == state.sort_key
+            and previous_projection.query.descending == state.descending
         )
+        # Discovery already supplies ascending names. Keep the annotation
+        # sequence while editing so Next still follows the original neighbor.
+        presorted = (
+            state.sort_key == 'name' and not state.descending
+            and (previous_projection is None or same_sort)
+        ) or (state.sort_key == 'annotation' and same_sort and not resort)
         projection = state.project(
             paths,
             self.dir_name,

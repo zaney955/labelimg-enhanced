@@ -37,7 +37,6 @@ from labelimg.platform.settings_keys import (
 )
 from labelimg.ui.actions import (
     add_actions,
-    format_shortcut,
     new_action,
     new_icon,
 )
@@ -704,20 +703,6 @@ class WorkbenchComposer:
         show_info = action(get_str('info'), self.show_info_dialog, None, 'about', get_str('infoDetail'))
         show_shortcut = action(get_str('shortcut'), self.show_shortcuts_dialog, None, 'keyboard-shortcuts', get_str('shortcutDetail'))
 
-        self.zoom_widget.setWhatsThis(
-            tr(
-                'zoom.help',
-                keyboard=(
-                    "%s / %s"
-                    % (
-                        format_shortcut("Ctrl+Alt+="),
-                        format_shortcut("Ctrl+Alt+-"),
-                    )
-                ),
-                wheel=format_shortcut("Ctrl+Wheel"),
-                shift_wheel=format_shortcut("Shift+Wheel"),
-            )
-        )
         self.zoom_widget.setEnabled(False)
 
         zoom_in = action(get_str('zoomin'), partial(self.add_zoom, 1),

@@ -731,6 +731,7 @@ class FileListFilterPanel(QFrame):
 
 class FileListControlBar(QWidget):
     viewChanged = pyqtSignal()
+    sortRequested = pyqtSignal()
     openFirstSearchResultRequested = pyqtSignal()
 
     SORT_LABEL_IDS = {
@@ -895,13 +896,9 @@ class FileListControlBar(QWidget):
         self.search_edit.selectAll()
 
     def _set_sort_key(self, key):
-        if key == self.state.sort_key:
-            self._update_sort_presentation()
-            self.viewChanged.emit()
-            return
         self.state.sort_key = key
         self._update_sort_presentation()
-        self.viewChanged.emit()
+        self.sortRequested.emit()
 
     def _set_descending(self, descending):
         descending = bool(descending)
@@ -910,7 +907,7 @@ class FileListControlBar(QWidget):
             return
         self.state.descending = descending
         self._update_sort_presentation()
-        self.viewChanged.emit()
+        self.sortRequested.emit()
 
     def reset_sort(self, _checked=False):
         changed = self.state.sort_key != "name" or self.state.descending
@@ -918,7 +915,7 @@ class FileListControlBar(QWidget):
         self.state.descending = False
         self._update_sort_presentation()
         if changed:
-            self.viewChanged.emit()
+            self.sortRequested.emit()
 
     def _update_sort_presentation(self):
         self.sort_actions[self.state.sort_key].setChecked(True)

@@ -40,7 +40,6 @@ from labelimg.platform.settings_keys import (
     SETTING_WIN_STATE,
 )
 from labelimg.ui.actions import (
-    format_shortcut,
     set_action_copy,
 )
 from labelimg.workbench.annotation_panel import update_annotation_summary
@@ -234,18 +233,6 @@ class MainWindow(
             button.setAccessibleName(action.text().replace('&', ''))
             button.setAccessibleDescription(action.toolTip())
         self.crop_controls.retranslate()
-        self.zoom_widget.setWhatsThis(tr(
-            'zoom.help',
-            keyboard=(
-                "%s / %s"
-                % (
-                    format_shortcut("Ctrl+Alt+="),
-                    format_shortcut("Ctrl+Alt+-"),
-                )
-            ),
-            wheel=format_shortcut("Ctrl+Wheel"),
-            shift_wheel=format_shortcut("Shift+Wheel"),
-        ))
         for language, action in self.language_actions.items():
             action.setChecked(language == current_language())
         self.canvas.refresh_interaction_hint()
@@ -1704,7 +1691,7 @@ class MainWindow(
                     quality=query.quality,
                 )
             self.file_list_controls.set_index_complete(True)
-            self.apply_file_list_view(scroll_current=False)
+            self.apply_file_list_view(scroll_current=False, resort=True)
         else:
             from labelimg.files import FileListProjection
             paths = tuple(self.m_img_list)
