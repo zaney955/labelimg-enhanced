@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from PyQt5.QtCore import QEvent, QEventLoop, QTimer
+from PyQt5.QtCore import QEvent, QEventLoop, QObject, QTimer
 from PyQt5.QtGui import QColor, QImage
 from PyQt5.QtWidgets import QApplication
 
@@ -52,6 +52,7 @@ def wait_until(app, predicate, timeout_seconds=30):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--count", type=int, default=10_000)
+    parser.add_argument("--paint", action="store_true", help="Show the offscreen window and time its first canvas paint")
     args = parser.parse_args()
     app = QApplication.instance() or QApplication([])
     with tempfile.TemporaryDirectory() as temporary_name:
@@ -85,7 +86,29 @@ def main():
             lambda: window._switch_annotation_directory(str(annotations))
         )
 
+        paints = []
+
+        class PaintProbe(QObject):
+            def eventFilter(self, watched, event):
+                if event.type() == QEvent.Paint and window.dir_name == str(images) and not paints:
+                    paints.append(time.perf_counter())
+                return False
+
+        if args.paint:
+            window.show()
+        # Flush queued work from the synchronous benchmark before measuring
+        # the new asynchronous request.
+        app.processEvents()
+        if args.paint:
+            probe = PaintProbe(window)
+            window.canvas.installEventFilter(probe)
+        beats = []
+        heartbeat = QTimer()
+        heartbeat.setInterval(10)
+        heartbeat.timeout.connect(lambda: beats.append(time.perf_counter()))
+        heartbeat.start()
         ready_started = time.perf_counter()
+        beats.append(ready_started)
         window.dir_name = None
         window.start_directory_load(str(images))
         ready = wait_until(app, lambda: window.dir_name == str(images))
@@ -99,7 +122,15 @@ def main():
             )
         complete_seconds = time.perf_counter() - complete_started
 
+        heartbeat.stop()
+        beats.append(time.perf_counter())
+        gaps = sorted(b - a for a, b in zip(beats, beats[1:]))
         print(f"files={args.count}")
+        if args.paint:
+            print(f"first_canvas_paint_seconds={paints[0] - ready_started:.3f}" if paints else "canvas did not paint")
+        print(f"largest_gap_started_seconds={beats[max(range(len(beats)-1), key=lambda i: beats[i+1]-beats[i])] - ready_started:.3f}")
+        print(f"event_loop_gap_p95_seconds={gaps[int(0.95 * (len(gaps) - 1))]:.3f}")
+        print(f"event_loop_gap_max_seconds={gaps[-1]:.3f}")
         print(f"synchronous_open_seconds={synchronous:.3f}")
         print(f"annotation_switch_seconds={annotation_switch:.3f}")
         print(f"async_directory_ready_seconds={ready_seconds:.3f} ready={ready}")
@@ -116,7 +147,7 @@ def main():
         window.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         app.processEvents()
-    return 0 if ready and complete and switched else 1
+    return 0 if ready and complete and switched and (not args.paint or paints) else 1
 
 
 if __name__ == "__main__":

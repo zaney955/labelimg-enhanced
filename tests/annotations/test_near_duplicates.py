@@ -25,6 +25,23 @@ def rectangle(label, left, top, right, bottom, session_id=None):
 
 
 class NearDuplicateDetectionTest(unittest.TestCase):
+    def test_sparse_detection_and_local_edit_skip_unrelated_pairs(self):
+        from unittest.mock import patch
+        from labelimg.canvas import near_duplicates
+        shapes = [rectangle("cat", i * 10, 0, i * 10 + 5, 5) for i in range(1000)]
+        cache = {}
+        with patch.object(near_duplicates, "_pair_score", wraps=near_duplicates._pair_score) as score:
+            self.assertFalse(detect_near_duplicate_clusters(shapes, cache=cache))
+            score.assert_not_called()
+            shapes[-1] = rectangle("dog", 1, 0, 6, 5)
+            result = detect_near_duplicate_clusters(shapes, cache=cache)
+            self.assertEqual(score.call_count, 1)
+            self.assertEqual(result[0].risk, CATEGORY_CONFLICT)
+            shapes[-1].label = "cat"
+            self.assertEqual(detect_near_duplicate_clusters(shapes, cache=cache)[0].risk,
+                             DUPLICATE_LABEL_RISK)
+            self.assertEqual(score.call_count, 1)
+
     def test_exact_and_pairwise_edge_close_boxes_cluster(self):
         exact = rectangle("cat", 10, 10, 110, 110, "a")
         shifted = rectangle("cat", 11, 9, 111, 109, "b")

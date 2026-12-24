@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
+from threading import Event
 import os
 import time
 
@@ -25,23 +27,39 @@ class _DirectoryLoadWorker(QObject):
 
     def __init__(self, generation, image_directory, annotation_directory, extensions):
         super().__init__()
+        self.cancelled = Event()
         self.generation = generation
+        self.ready = Event()
         self.image_directory = image_directory
         self.annotation_directory = annotation_directory
         self.extensions = tuple(extensions)
 
+    def check_cancelled(self):
+        if self.cancelled.is_set():
+            raise CancelledError()
+
     @pyqtSlot()
     def run(self):
         try:
-            paths = discover_images(self.image_directory, self.extensions)
+            paths = discover_images(self.image_directory, self.extensions, self.cancelled.is_set)
+            self.check_cancelled()
             self.discovered.emit(self.generation, paths)
+            # Avoid competing for the interpreter during first-frame publication.
+            # Bound the wait in case a modal dialog or shutdown delays the GUI.
+            if len(paths) > UI_BATCH_SIZE:
+                self.ready.wait(timeout=0.25)
+                self.check_cancelled()
             workspace = AnnotationWorkspace(
                 save_dir=self.annotation_directory, image_dir=self.image_directory
             )
             scan_directory = self.annotation_directory or self.image_directory
             if scan_directory and os.path.isdir(scan_directory):
-                workspace.scan(scan_directory)
+                self.check_cancelled()
+                workspace.scan(scan_directory, progress=self.check_cancelled)
+            self.check_cancelled()
             self.indexed.emit(self.generation, workspace)
+        except CancelledError:
+            pass
         except Exception as error:
             self.failed.emit(self.generation, error)
         finally:
@@ -55,9 +73,14 @@ class _AnnotationDirectoryWorker(QObject):
 
     def __init__(self, generation, directory, image_directory=None):
         super().__init__()
+        self.cancelled = Event()
         self.generation = generation
         self.directory = directory
         self.image_directory = image_directory
+
+    def check_cancelled(self):
+        if self.cancelled.is_set():
+            raise CancelledError()
 
     @pyqtSlot()
     def run(self):
@@ -66,8 +89,12 @@ class _AnnotationDirectoryWorker(QObject):
                 save_dir=self.directory, image_dir=self.image_directory
             )
             if self.directory and os.path.isdir(self.directory):
-                workspace.scan(self.directory)
+                self.check_cancelled()
+                workspace.scan(self.directory, progress=self.check_cancelled)
+            self.check_cancelled()
             self.indexed.emit(self.generation, self.directory, workspace)
+        except CancelledError:
+            pass
         except Exception as error:
             self.failed.emit(self.generation, error)
         finally:
@@ -124,6 +151,12 @@ class DirectoryLoadingMixin:
         if not directory or not self.may_continue():
             return False
         self._ensure_directory_loading()
+        self._cancel_directory_workers()
+        # The previous PNG queue may still be probing thousands of headers.
+        # Retire it when discovery starts, before decoding the new first image.
+        cache = getattr(self, "_image_decode_cache", None)
+        if cache is not None:
+            cache.cancel_directory_preparation()
         self._directory_load_generation += 1
         generation = self._directory_load_generation
         self._directory_pending_paths = ()
@@ -173,6 +206,7 @@ class DirectoryLoadingMixin:
         self._ensure_directory_loading()
         self._directory_load_kind = "annotations"
         self._directory_load_request = (directory,)
+        self._cancel_directory_workers()
         self._directory_load_generation += 1
         generation = self._directory_load_generation
         self._directory_pending_paths = ()
@@ -203,8 +237,15 @@ class DirectoryLoadingMixin:
         from PyQt5.QtGui import QImageReader
         return QImageReader.supportedImageFormats()
 
+    def _cancel_directory_workers(self):
+        for _thread, worker in self._directory_load_jobs.values():
+            worker.cancelled.set()
+            if isinstance(worker, _DirectoryLoadWorker):
+                worker.ready.set()
+
     def stop_directory_load(self):
         self._ensure_directory_loading()
+        self._cancel_directory_workers()
         self._directory_load_generation += 1
         self._directory_initial_selection = None
         self._directory_pending_paths = ()
@@ -250,7 +291,11 @@ class DirectoryLoadingMixin:
         if published is False:
             self.stop_directory_load()
             return
-        self._directory_initial_selection = (self.file_path, initial_index)
+        # load_file may already have resorted the displayed rows by time.
+        # Save the fallback position in discovery order for the final sort.
+        self._directory_initial_selection = (
+            (self.file_path, paths.index(self.file_path)) if self.file_path in paths else None
+        )
         self._directory_pending_paths = tuple(paths[published:])
         self._directory_projection_pending = bool(
             self._directory_pending_paths
@@ -259,6 +304,9 @@ class DirectoryLoadingMixin:
         if self._directory_projection_pending:
             QTimer.singleShot(0, lambda current=generation: self._publish_next_path_batch(current))
         self._directory_feedback("directoryLoading.indexing", count=len(paths))
+        job = self._directory_load_jobs.get(generation)
+        if job is not None:
+            job[1].ready.set()
 
     def _publish_next_path_batch(self, generation):
         if generation != self._directory_load_generation:
@@ -285,14 +333,15 @@ class DirectoryLoadingMixin:
         if generation != self._directory_load_generation:
             return
         try:
-            self.annotation_workspace.adopt_index(workspace)
+            self.annotation_workspace.adopt_index(workspace, take_ownership=True)
         except YoloClassMappingDeclined:
             self.stop_directory_load()
             return
-        for label in self.annotation_workspace.candidate_labels:
+        candidates = self.annotation_workspace.candidate_labels
+        for label in candidates:
             if label not in self.label_hist:
                 self.label_hist.append(label)
-        self.refresh_candidate_labels()
+        self.refresh_candidate_labels(candidates)
         if self._directory_pending_paths:
             self._directory_pending_workspace = workspace
         else:
@@ -324,8 +373,12 @@ class DirectoryLoadingMixin:
         self._directory_projection_pending = False
         self._directory_status_pending = False
         self.file_list_controls.set_index_complete(True)
-        self.apply_file_list_view(scroll_current=False, resort=True)
+        state = self.file_list_controls.state
+        if state.filter_active or state.sort_key != 'name' or state.descending:
+            self.apply_file_list_view(scroll_current=False, resort=True)
         self._finish_directory_initial_selection()
+        if len(self.m_img_list) > 256 and self._directory_load_kind == "images":
+            self._ensure_image_decode_cache().prepare_directory(self.m_img_list)
         self.file_list_widget.viewport().update()
         self.update_file_selection_count()
         self._complete_directory_feedback()

@@ -900,7 +900,10 @@ class SynchronizedRenamer:
                     for path in touched
                 }
                 self.last_resource_bytes = {}
+                image_keys = {os.path.normcase(path) for path in (*mapping, *mapping.values())}
                 for path in touched:
+                    if os.path.normcase(path) in image_keys:
+                        continue
                     key = os.path.normcase(os.path.abspath(path))
                     try:
                         with open(path, "rb") as source:
@@ -1198,6 +1201,7 @@ class SynchronizedRenamer:
 
     def _json_candidates(self, mapping):
         paths = set()
+        visited = set()
         for source in mapping:
             old_stem = os.path.splitext(os.path.basename(source))[0]
             for directory in annotation_directories(
@@ -1206,6 +1210,10 @@ class SynchronizedRenamer:
                 self.image_dir,
             ):
                 paths.add(os.path.join(directory, old_stem + ".json"))
+                key = os.path.normcase(directory)
+                if key in visited:
+                    continue
+                visited.add(key)
                 try:
                     names = os.listdir(directory)
                 except OSError:

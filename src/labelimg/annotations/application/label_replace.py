@@ -88,6 +88,7 @@ class LabelReplacementTransaction:
         if any(char in new_label for char in "\r\n\x00"):
             raise ValueError("Label names cannot contain line breaks or null characters")
         items, fingerprints = [], {}
+        batch_sources = {}
         merges = False
         paths = tuple(dict.fromkeys(map(str, image_paths)))
         for index, image_path in enumerate(paths):
@@ -149,6 +150,7 @@ class LabelReplacementTransaction:
             if annotation_format is AnnotationFormat.YOLO:
                 vocabulary = plan_yolo_vocabulary(
                     target, save_dir=self._workspace.save_dir, image_dir=self._workspace.image_dir,
+                    batch_sources=batch_sources,
                     reserved=(*self._workspace.yolo_vocabulary, *document.class_names),
                     labels=(*(box.label for box in document.boxes), new_label),
                 )

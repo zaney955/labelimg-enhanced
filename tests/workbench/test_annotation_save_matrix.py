@@ -562,7 +562,55 @@ class AnnotationSaveMatrixTest(unittest.TestCase):
         self.save("autosave")
         self.assertEqual(target.read_bytes(), content)
 
+    def test_failed_batch_rename_after_autosave_keeps_original_documents(self):
+        image, _ = self.nested_fixture()
+        other = image.with_name("b.png")
+        self.image.save(str(other))
+        for path in (image, other):
+            self.write_document(path.with_suffix(".xml"), AnnotationFormat.PASCAL_VOC, path)
+        self.open_workspace(image, image.parent)
+        self.add_box()
+        self.save("autosave")
+        before = {path: path.read_bytes() for path in image.parent.iterdir()}
+        mapping = {str(path): str(path.with_name("new-" + path.name)) for path in (image, other)}
+        replace = os.replace
+        published = []
+
+        def fail_second_image(source, target):
+            if str(target) in mapping.values():
+                published.append(target)
+                if len(published) == 2:
+                    raise OSError("second image publication failed")
+            return replace(source, target)
+
+        with patch("os.replace", side_effect=fail_second_image), \
+                patch("labelimg.files.ui.controller.localized_warning") as warning:
+            self.window.execute_file_rename(mapping)
+        warning.assert_called_once()
+        self.assertEqual(len(published), 2)
+        self.assertEqual(self.window.file_path, str(image))
+        self.assertEqual({path: path.read_bytes() for path in image.parent.iterdir()}, before)
+        self.assertFalse(self.window.dirty)
+
+    def test_review_after_autosave_preserves_saved_boxes(self):
+        image, _ = self.nested_fixture()
+        target = image.with_suffix(".xml")
+        self.write_document(target, AnnotationFormat.PASCAL_VOC, image)
+        self.open_workspace(image, image.parent)
+        self.add_box()
+        self.save("autosave")
+        self.window.set_current_review_state("verified")
+        self.save("autosave")
+        self.assert_labels(target, image, ["old", "new"])
+        self.assertTrue(AnnotationDocument.inspect(str(target)).verified)
+
+    def test_autosave_rejects_replacement_during_projection(self):
+        self.check_change_during_projection(autosave=True)
+
     def test_edit_history_uses_the_document_version_even_if_disk_changes_before_projection(self):
+        self.check_change_during_projection(autosave=False)
+
+    def check_change_during_projection(self, autosave):
         image, _ = self.nested_fixture()
         target = image.with_suffix(".xml")
         self.write_document(target, AnnotationFormat.PASCAL_VOC, image)
@@ -579,7 +627,11 @@ class AnnotationSaveMatrixTest(unittest.TestCase):
         self.window.auto_saving.setChecked(False)
         self.add_box()
         with patch.object(self.window, "_handle_annotation_storage_conflict") as conflict:
-            self.window.save_file()
+            if autosave:
+                self.window.auto_saving.setChecked(True)
+                self.window.save_dirty_annotations()
+            else:
+                self.window.save_file()
         conflict.assert_called_once()
         self.assertTrue(self.window.dirty)
         self.assertEqual(target.read_bytes(), external)

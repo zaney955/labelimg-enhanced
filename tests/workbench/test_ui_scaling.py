@@ -284,6 +284,32 @@ class UiScalingTest(unittest.TestCase):
         self.assertEqual(self.window.ui_scale.percent, 100)
         self.assertEqual(dialog.scale_control.combo.currentData(), 100)
 
+    def test_filter_footer_and_keyboard_access_after_zoom_and_search(self):
+        controls = self.window.file_list_controls
+        controls.set_workspace_available(True)
+        controls.set_index_complete(True)
+        controls.set_available_categories([f'category{i}' for i in range(100)])
+        panel = controls.filter_panel
+        for scale in (100, 125, 150, 200):
+            self.window.ui_scale.set_percent(scale, persist=False)
+            self.settle_scale()
+            controls.show_filter_panel()
+            self.app.processEvents()
+            self.assertGreaterEqual(panel.category_list.item(0).sizeHint().height(),
+                                    panel.category_list.fontMetrics().height())
+            for query in ('missing', ''):
+                panel.category_search.setText(query)
+                self.app.processEvents()
+                self.assertTrue(panel.screen().availableGeometry().contains(panel.geometry()))
+                self.assertTrue(panel.rect().contains(panel.clear_button.geometry()))
+            panel.quality_combo.setFocus(Qt.TabFocusReason)
+            self.app.processEvents()
+            self.assertTrue(panel.quality_combo.hasFocus())
+            self.assertTrue(panel.scroll.viewport().rect().contains(
+                panel.quality_combo.mapTo(panel.scroll.viewport(), panel.quality_combo.rect().center())))
+            QTest.mouseClick(panel.clear_button, Qt.LeftButton)
+            panel.hide()
+
     def test_repeated_zoom_and_theme_language_switch_do_not_accumulate_sizes(self):
         header = self.window.dock.panel_header
         original = (self.window.tools.width(), header.height(), self.window.tools.buttons['select'].iconSize())

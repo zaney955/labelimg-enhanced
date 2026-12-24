@@ -34,7 +34,9 @@ Progress and Stop/Resume occupy the middle of the [unified workbench status bar]
 
 Resume preserves the request kind and arguments: an annotation-directory request restarts annotation indexing rather than reopening the previous image directory. Progress transitions and completion discard queued ordinary results, preventing old file/category messages from resurfacing after a task.
 
-A corrupt or disappearing non-current file contributes to an aggregated warning without aborting the load. If the proposed current image cannot load, the coordinator tries the next usable image. Repeated errors do not open one modal dialog per file.
+Before switching sessions, the coordinator decodes the proposed image and loads its selected document. A read failure advances to the next candidate and wraps once. Cancelling a document or class-mapping prompt ends the transition immediately. If all candidates fail, an existing session stays open and one error is shown. On an empty workbench, invalid annotation rows remain available for diagnosis.
+
+Stopping or superseding a load signals the discovery and indexing workers. Workers check cancellation between directory entries, resource reads and document parses. A blocking filesystem call can still take time to return. Every publication also checks the request generation.
 
 Application-owned file operations update the index immediately. Debounced metadata differences in the watched annotation directory update only affected image statuses and candidate-label contributions. Other external changes appear through refresh, reopening, or access to the affected file; directory events never trigger a full synchronous rescan.
 
@@ -54,6 +56,8 @@ Worker ownership lasts until the QThread finishes, rather than only until the sc
 
 Workers discover and sort paths, then build remaining annotation snapshots without mutating the active workspace. Every queued path/status publication also carries its originating generation. File mutations invalidate outstanding discovery/index projections before pumping UI events, so old results cannot replace the updated file list. The UI thread checks the generation and applies results through their authoritative owner. Application and domain modules neither import Qt nor expose Qt thread types.
 
+The file list groups images by filename stem and checks their actual mapped paths before refreshing sidecars. The workspace tracks CreateML references per collection and YOLO stems per mapping source. Replacing a collection refreshes images referenced by either version. Candidate counts combine stored labels with active choices and retained edits. The watcher takes debounced snapshots off the GUI thread and rejects results for replaced targets or baselines.
+
 One per-image snapshot supplies document choices, active choice, annotation/review state, ambiguity/persistence flags, candidate-label contribution, and resource fingerprints. File-list population consumes this bulk state instead of independently querying each property.
 
 The index avoids repeated work:
@@ -67,6 +71,8 @@ The index avoids repeated work:
 ## Performance budget
 
 The opt-in [benchmark](../../tools/benchmark_directory_loading.py) exercises real image- and annotation-directory transitions with local PNG/Pascal VOC fixtures, excluding fixture creation. Run it in the target environment and report the checkout, interpreter, workload and measured timings; past results are not current performance guarantees.
+
+Run `python tools/benchmark_directory_loading.py --count 10000 --paint` with the offscreen Qt platform to include the first canvas paint event. The benchmark reports the 95th percentile and maximum interval between 10 ms timer callbacks. Those intervals include event scheduling, rendering and competing work. The separate publication measurement times the ready callback and row batches.
 
 | 10,000-file milestone | Target |
 | --- | ---: |

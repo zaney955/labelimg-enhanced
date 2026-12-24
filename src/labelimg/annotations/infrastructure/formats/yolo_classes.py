@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import codecs
 import locale
 import hashlib
+import os
 from pathlib import Path
 
 import yaml
@@ -17,7 +18,7 @@ ENCODE_METHOD = "utf-8"
 
 
 def is_yolo_class_table(path):
-    return Path(path).name.casefold() in {"classes.txt", "predefined_classes.txt"}
+    return os.path.basename(path).casefold() in {"classes.txt", "predefined_classes.txt"}
 
 
 def decode_yolo_classes(content):

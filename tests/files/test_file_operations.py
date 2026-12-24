@@ -365,6 +365,18 @@ class FileOperationsTest(unittest.TestCase):
             SynchronizedRenamer().rename(mapping)
         self.assertEqual({path: path.read_bytes() for path in root.iterdir()}, before)
 
+    def test_batch_rename_scans_once_per_lease_phase_and_retains_no_pixels(self):
+        root = Path(self.images)
+        mapping = {root / f"{i}.jpg": root / f"new-{i}.jpg" for i in range(8)}
+        for path in mapping:
+            path.write_bytes(b"x" * 8192)
+        renamer = SynchronizedRenamer()
+        with patch("os.listdir", wraps=os.listdir) as listed:
+            renamer.rename(mapping)
+        self.assertEqual(listed.call_count, 2)
+        self.assertFalse(any(renamer.last_resource_bytes.values()))
+        self.assertTrue(all(path.stat().st_size == 8192 for path in mapping.values()))
+
     def test_batch_rename_can_swap_names(self):
         first = os.path.join(self.images, "a.png")
         second = os.path.join(self.images, "b.png")

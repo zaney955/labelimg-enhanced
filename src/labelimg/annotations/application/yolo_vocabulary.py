@@ -28,18 +28,56 @@ class YoloVocabularyPlan:
     fingerprints: tuple
 
 
-def plan_yolo_vocabulary(annotation_path, *, save_dir=None, image_dir=None, reserved=(), labels=()):
+class YoloMappingIndex:
+    """Cache directory membership only. Always read and fingerprint class files."""
+
+    def __init__(self):
+        self._directories = {}
+
+    def discover(self, root):
+        pending = [os.fspath(root)]
+        visited = {}
+        paths = set()
+        while pending:
+            directory = pending.pop()
+            try:
+                stat = os.stat(directory, follow_symlinks=False)
+                stamp = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+                cached = self._directories.get(directory)
+                if cached is None or cached[0] != stamp:
+                    folders, tables = [], []
+                    with os.scandir(directory) as entries:
+                        for entry in entries:
+                            if entry.name.startswith(".labelimg-"):
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if not entry.is_junction():
+                                    folders.append(entry.path)
+                            elif entry.name.casefold() == "classes.txt":
+                                tables.append(entry.path)
+                    cached = stamp, folders, tables
+            except FileNotFoundError:
+                continue
+            visited[directory] = cached
+            pending.extend(cached[1])
+            paths.update(cached[2])
+        self._directories = visited
+        return paths
+
+
+def plan_yolo_vocabulary(annotation_path, *, save_dir=None, image_dir=None, reserved=(), labels=(),
+                         index=None, batch_sources=None):
     shared = shared_yolo_classes_path(annotation_path, save_dir, image_dir)
     root = Path(shared).parent
     boundary = root.resolve()
     paths = {shared, str(Path(annotation_path).absolute().parent / "classes.txt")}
-    for directory, children, filenames in os.walk(root):
-        children[:] = sorted(
-            child for child in children
-            if not child.startswith(".labelimg-")
-            and (Path(directory) / child).resolve().is_relative_to(boundary)
-        )
-        paths.update(str(Path(directory) / name) for name in filenames if name.casefold() == "classes.txt")
+    if batch_sources is not None and root in batch_sources:
+        paths.update(batch_sources[root])
+    else:
+        discovered = (index or YoloMappingIndex()).discover(root)
+        if batch_sources is not None:
+            batch_sources[root] = discovered
+        paths.update(discovered)
 
     contents = {}
     fingerprints = {}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 import os
 import re
 
@@ -24,14 +25,16 @@ def _logical_key(value):
 def relative_image_sort_key(path, root):
     """Return a portable natural key with relative directories grouped."""
     absolute = os.path.abspath(os.fspath(path))
-    relative = os.path.relpath(absolute, os.path.abspath(os.fspath(root)))
+    prefix = os.fspath(root).rstrip(os.sep) + os.sep
+    relative = (absolute[len(prefix):] if absolute.startswith(prefix)
+                else os.path.relpath(absolute, os.path.abspath(os.fspath(root))))
     parts = relative.replace("\\", "/").split("/")
     directories = tuple(_logical_key(part) for part in parts[:-1])
     filename = _logical_key(parts[-1] if parts else "")
     return directories, filename, absolute.casefold()
 
 
-def discover_images(directory, extensions):
+def discover_images(directory, extensions, cancelled=None):
     """Discover supported images recursively in one stable natural order."""
     root = os.path.abspath(os.fspath(directory))
     supported = tuple(
@@ -39,10 +42,27 @@ def discover_images(directory, extensions):
         else "." + str(value).casefold()
         for value in extensions
     )
-    images = []
+    groups = []
     for current, _directories, filenames in os.walk(root):
+        if cancelled and cancelled():
+            raise CancelledError()
+        names = []
         for filename in filenames:
+            if cancelled and cancelled():
+                raise CancelledError()
             if filename.casefold().endswith(supported):
-                images.append(os.path.abspath(os.path.join(current, filename)))
-    images.sort(key=lambda path: relative_image_sort_key(path, root))
+                names.append(filename)
+        if names:
+            relative = os.path.relpath(current, root)
+            group = () if relative == "." else tuple(_logical_key(p) for p in relative.split(os.sep))
+            groups.append((group, current, names))
+    # Resolve relative directories once per folder, even for flat datasets.
+    images = []
+    for _, current, names in sorted(groups, key=lambda group: group[0]):
+        def sort_key(name):
+            if cancelled and cancelled():
+                raise CancelledError()
+            return _logical_key(name), name.casefold()
+        for name in sorted(names, key=sort_key):
+            images.append(os.path.join(current, name))
     return tuple(images)

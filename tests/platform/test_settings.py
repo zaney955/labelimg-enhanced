@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+from pathlib import Path
+from unittest.mock import patch
 import os
 import tempfile
 import unittest
@@ -9,6 +11,33 @@ from labelimg.platform.settings import Settings
 __author__ = 'TzuTaLin'
 
 class TestSettings(unittest.TestCase):
+
+    def test_failed_write_preserves_previous_settings_and_removes_staging(self):
+        with tempfile.TemporaryDirectory() as root:
+            settings = Settings()
+            settings.path = str(Path(root) / "settings.pkl")
+            settings["mode"] = 1
+            settings.save()
+            original = Path(settings.path).read_bytes()
+            settings["mode"] = 2
+            for operation in ("pickle.dump", "os.fsync", "os.replace"):
+                with self.subTest(operation=operation), patch(operation, side_effect=OSError("busy")):
+                    with self.assertRaises(OSError):
+                        settings.save()
+                    self.assertEqual(Path(settings.path).read_bytes(), original)
+                    self.assertEqual(list(Path(root).iterdir()), [Path(settings.path)])
+
+    def test_corrupt_content_is_retained_and_reason_reported(self):
+        with tempfile.TemporaryDirectory() as root:
+            settings = Settings()
+            settings.path = str(Path(root) / "settings.pkl")
+            Path(settings.path).write_bytes(b"broken")
+            with self.assertLogs(level="WARNING"):
+                self.assertFalse(settings.load())
+            self.assertTrue(settings.load_error)
+            settings.save()
+            self.assertEqual(Path(settings.backup_path).read_bytes(), b"broken")
+            self.assertTrue(settings.load())
 
     def test_basic(self):
         settings = Settings()

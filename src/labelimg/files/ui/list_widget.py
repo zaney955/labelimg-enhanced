@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from labelimg.ui.metrics import dp
 from labelimg.ui.theme import COLORS, theme_style
 
 
@@ -57,6 +58,7 @@ from PyQt5.QtWidgets import (
     QToolTip,
     QVBoxLayout,
     QWidget,
+    QScrollArea,
     QActionGroup,
 )
 from labelimg.ui.control_style import ComboBox as QComboBox
@@ -330,7 +332,7 @@ class FileListFilterPanel(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Popup)
         self.setObjectName("fileListFilterPanel")
-        self.setFixedWidth(360)
+        self.setFixedWidth(dp(360))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(10)
@@ -346,6 +348,17 @@ class FileListFilterPanel(QFrame):
         header.addWidget(self.close_button)
         layout.addLayout(header)
 
+        self.scroll = QScrollArea(self)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setMinimumHeight(0)
+        self.body = QWidget()
+        body_layout = QVBoxLayout(self.body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(dp(10))
+        self.scroll.setWidget(self.body)
+        layout.addWidget(self.scroll, 1)
         self.category_section = QFrame()
         self.category_section.setObjectName("fileFilterSection")
         category_layout = QVBoxLayout(self.category_section)
@@ -401,7 +414,7 @@ class FileListFilterPanel(QFrame):
         self.category_match_help.setObjectName("fileFilterMuted")
         self.category_match_help.setWordWrap(True)
         category_layout.addWidget(self.category_match_help)
-        layout.addWidget(self.category_section)
+        body_layout.addWidget(self.category_section)
         self._categories = frozenset()
         self._available_categories = ()
         self.category_search.textChanged.connect(self._filter_category_rows)
@@ -473,7 +486,9 @@ class FileListFilterPanel(QFrame):
             form.addWidget(combo, index // 2 * 2 + 1, index % 2)
         self.form = form
         state_layout.addLayout(form)
-        layout.addWidget(self.state_section)
+        body_layout.addWidget(self.state_section)
+        for control in self.body.findChildren(QWidget):
+            control.installEventFilter(self)
         divider = QFrame()
         divider.setObjectName("fileFilterDivider")
         divider.setFixedHeight(1)
@@ -604,23 +619,30 @@ class FileListFilterPanel(QFrame):
             item = QListWidgetItem(label)
             item.setData(Qt.UserRole, label)
             item.setToolTip(label)
-            item.setSizeHint(QSize(0, 28))
+            item.setSizeHint(QSize(0, self._row_height()))
             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if label in self._categories else Qt.Unchecked)
             self.category_list.addItem(item)
         del blockers
         self._filter_category_rows()
 
+    def _row_height(self):
+        return max(dp(28), self.category_list.fontMetrics().height() + dp(8))
+
     def _filter_category_rows(self, _text=None):
         query = self.category_search.text().strip().casefold()
         visible = 0
+        blocker = QSignalBlocker(self.category_list)
+        row_height = self._row_height()
         for row in range(self.category_list.count()):
             item = self.category_list.item(row)
+            item.setSizeHint(QSize(0, row_height))
             matches = query in item.text().casefold()
             item.setHidden(not matches)
             visible += matches
+        del blocker
         self.category_list.setVisible(bool(visible))
-        self.category_list.setFixedHeight(min(5, max(1, visible)) * 28 + 8)
+        self.category_list.setFixedHeight(min(5, max(1, visible)) * self._row_height() + dp(8))
         self.category_empty.setText(tr(
             "fileFilter.categoryNoMatch" if self.category_list.count()
             else "fileFilter.categoryEmpty"
@@ -676,10 +698,13 @@ class FileListFilterPanel(QFrame):
 
     def show_for(self, button):
         self.ensurePolished()
-        self._fit_content()
-        self.show()
-        self._fit_content()
         position = button.mapToGlobal(button.rect().bottomRight())
+        screen = QApplication.screenAt(position) or button.screen()
+        self._filter_category_rows()
+        self._fit_content(screen)
+        self.show()
+        self._fit_content(screen)
+        self.scroll.verticalScrollBar().setValue(0)
         x = position.x() - self.width()
         y = position.y() + 2
         screen = QApplication.screenAt(position)
@@ -696,24 +721,31 @@ class FileListFilterPanel(QFrame):
         self.move(x, y)
         self.raise_()
         self.category_search.setFocus(Qt.PopupFocusReason)
+        # The application reapplies scaled baseline sizes when a hidden popup
+        # first shows. Restore the current result count after that pass.
+        QTimer.singleShot(0, self._refresh_visible_rows)
 
-    def _fit_content(self):
-        for filter_section in (self.category_section, self.state_section):
-            filter_section.layout().invalidate()
-            filter_section.layout().activate()
-        self.layout().invalidate()
-        self.layout().activate()
-        self.adjustSize()
-        screen = self.screen()
-        if screen is not None and not self.category_list.isHidden():
-            overflow = self.height() - screen.availableGeometry().height() + 20
-            if overflow > 0:
-                self.category_list.setFixedHeight(max(36, self.category_list.height() - overflow))
-                self.category_section.layout().invalidate()
-                self.category_section.layout().activate()
-                self.layout().invalidate()
-                self.layout().activate()
-                self.adjustSize()
+    def _refresh_visible_rows(self):
+        if self.isVisible():
+            self._filter_category_rows()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.FocusIn and self.body.isAncestorOf(watched):
+            self.scroll.ensureWidgetVisible(watched, 0, dp(6))
+        return super().eventFilter(watched, event)
+
+    def _fit_content(self, screen=None):
+        screen = screen or self.screen()
+        available = screen.availableGeometry()
+        self.setFixedWidth(min(dp(360), available.width()))
+        for widget in (self.category_section, self.state_section, self.body, self):
+            widget.layout().invalidate()
+            widget.layout().activate()
+        body = self.body.layout()
+        height = max(body.sizeHint().height(), body.heightForWidth(self.scroll.viewport().width()))
+        self.body.setMinimumHeight(height)
+        chrome = self.layout().sizeHint().height() - self.scroll.sizeHint().height()
+        self.resize(self.width(), min(available.height() - dp(8), height + chrome))
         if screen is not None and self.isVisible():
             available = screen.availableGeometry()
             self.move(
@@ -1117,6 +1149,7 @@ class FileListItem:
         self._text = str(text)
         self._tooltip = ""
         self._data = {}
+        self._projection_state = None
         self._hidden = False
         self._selected = False
         self._widget = None
@@ -1158,7 +1191,22 @@ class FileListItem:
             self._tooltip = str(value)
         else:
             self._data[role] = value
+        if role in (Qt.UserRole, FILE_ANNOTATION_STATE_ROLE, FILE_REVIEW_STATE_ROLE,
+                    FILE_PERSISTENCE_FLAGS_ROLE, FILE_QUALITY_FINDINGS_ROLE, FILE_CATEGORY_LABELS_ROLE):
+            self._projection_state = None
         self._changed((role,))
+
+    def projection_state(self):
+        if self._projection_state is None:
+            self._projection_state = FileListItemState(
+                path=self.data(Qt.UserRole),
+                annotation_state=self.data(FILE_ANNOTATION_STATE_ROLE),
+                review_state=self.data(FILE_REVIEW_STATE_ROLE),
+                persistence_flags=self.data(FILE_PERSISTENCE_FLAGS_ROLE),
+                quality_findings=self.data(FILE_QUALITY_FINDINGS_ROLE),
+                labels=self.data(FILE_CATEGORY_LABELS_ROLE),
+            )
+        return self._projection_state
 
     def isHidden(self):
         return self._hidden

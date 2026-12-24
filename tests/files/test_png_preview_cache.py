@@ -138,6 +138,34 @@ class PngPreviewCacheTest(unittest.TestCase):
         self.assertEqual(order, ['foreground', 'background'])
         self.assertEqual(errors, ['cancelled'])
 
+    def test_cancel_before_next_directory_is_discovered(self):
+        from labelimg.files.ui.preview_warmup import PreviewWarmup
+        from labelimg.files.ui.preview_disk_cache import PreviewDiskCache
+        worker = PreviewWarmup(PreviewDiskCache(self.disk))
+        began, release = threading.Event(), threading.Event()
+
+        def decode(path, _token, _fp, _bounds, _disk, cancelled, _speculative):
+            began.set()
+            release.wait(3)
+            observed.append(cancelled())
+
+        observed = []
+        try:
+            with patch('labelimg.files.ui.preview_warmup._decode_image', side_effect=decode):
+                worker.submit((self.path,) * 4, (640, 480))
+                self.assertTrue(began.wait(3))
+                worker.cancel()
+                release.set()
+                self.assertTrue(worker.wait(3))
+                self.assertEqual(observed, [True])
+                worker.submit((self.path,), (640, 480))
+                self.assertTrue(worker.wait(3))
+                self.assertEqual(observed, [True, False])
+        finally:
+            release.set()
+            worker.shutdown()
+            worker.join()
+
     def test_switching_directory_discards_old_warmup_queue(self):
         from labelimg.files.ui.preview_warmup import PreviewWarmup
         from labelimg.files.ui.preview_disk_cache import PreviewDiskCache

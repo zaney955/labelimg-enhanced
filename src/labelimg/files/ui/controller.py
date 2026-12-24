@@ -6,6 +6,7 @@ import os.path
 import platform
 import subprocess
 
+from dataclasses import replace
 from functools import partial
 
 from PyQt5.QtCore import (
@@ -31,6 +32,7 @@ from labelimg.ui.actions import new_icon
 from labelimg.localization.runtime import localize_message_box_buttons, question as localized_question, tr, warning as localized_warning
 from labelimg.annotations import AnnotationFormat, annotation_stems_for_image, fingerprint_image
 from labelimg.files import discover_images
+from labelimg.files.model import FileListItemState, FileListProjection
 from labelimg.platform.text import native_text as ustr
 from labelimg.files.ui.list_widget import BatchRenameDialog, CURRENT_IMAGE_ROLE, FILE_CATEGORY_LABELS_ROLE, FILE_ANNOTATION_STATE_ROLE, FILE_PERSISTENCE_FLAGS_ROLE, FILE_QUALITY_FINDINGS_ROLE, FILE_REVIEW_STATE_ROLE, validate_base_name, validate_rename_mapping
 from labelimg.files.application.operations import FileOperationError
@@ -247,28 +249,16 @@ class FileActionsMixin(ProgressiveImageActions):
         # Published rows may still be a prefix of the discovered workspace.
         # View refreshes must never turn that prefix into the workspace itself.
         paths = list(self.m_img_list)
-        annotation_states = {
-            path: item.data(FILE_ANNOTATION_STATE_ROLE)
-            for path, item in items.items()
-        }
-        review_states = {
-            path: item.data(FILE_REVIEW_STATE_ROLE)
-            for path, item in items.items()
-        }
-        persistence_flags = {
-            path: tuple(
-                item.data(FILE_PERSISTENCE_FLAGS_ROLE) or ()
-            )
-            for path, item in items.items()
-        }
-        quality_findings = {
-            path: tuple(item.data(FILE_QUALITY_FINDINGS_ROLE) or ())
-            for path, item in items.items()
-        }
-        category_labels = {
-            path: item.data(FILE_CATEGORY_LABELS_ROLE) or ()
-            for path, item in items.items()
-        }
+        def project_row(path):
+            item = items.get(path)
+            row = item.projection_state() if item is not None else FileListItemState(path)
+            if state.sort_key == "modified":
+                try:
+                    row = replace(row, modified_time=os.path.getmtime(path))
+                except OSError:
+                    pass
+            return row
+
         previous_projection = getattr(self, '_file_list_projection', None)
         include_advanced_filters = self.file_list_controls.index_complete
         same_sort = (
@@ -282,16 +272,9 @@ class FileActionsMixin(ProgressiveImageActions):
             state.sort_key == 'name' and not state.descending
             and (previous_projection is None or same_sort)
         ) or (state.sort_key == 'annotation' and same_sort and not resort)
-        projection = state.project(
-            paths,
-            self.dir_name,
-            annotation_state_for=annotation_states.get,
-            review_state_for=review_states.get,
-            persistence_flags_for=persistence_flags.get,
-            quality_findings_for=quality_findings.get,
-            presorted=presorted,
-            include_advanced_filters=include_advanced_filters,
-            labels_for=category_labels.get,
+        projection = FileListProjection.create(
+            self.dir_name, (project_row(path) for path in paths),
+            state.projection_query(include_advanced_filters), presorted=presorted,
         )
         ordered = projection.ordered_paths
         self._file_list_projection = projection
@@ -1019,6 +1002,7 @@ class FileActionsMixin(ProgressiveImageActions):
             for row in range(self.file_list_widget.count())
         }
         self.m_img_list = [path for path in before if path not in succeeded]
+        self._index_image_stems(self.m_img_list)
         blocker = QSignalBlocker(self.file_list_widget)
         self.file_list_widget.setItems(
             existing[path] if path in existing else self._file_list_item(path)
@@ -1341,6 +1325,9 @@ class FileActionsMixin(ProgressiveImageActions):
         if not self.dir_name:
             return os.path.basename(image_path)
 
+        prefix = os.fspath(self.dir_name).rstrip(os.sep) + os.sep
+        if isinstance(image_path, str) and image_path.startswith(prefix):
+            return image_path[len(prefix):]
         image_path = os.path.abspath(image_path)
         display_root = os.path.abspath(self.dir_name)
         try:
@@ -1370,13 +1357,13 @@ class FileActionsMixin(ProgressiveImageActions):
         if item is None:
             return
         item.setData(Qt.UserRole, image_path)
-        annotation_state, review_state, flags = self.file_workspace_state(
-            image_path
+        annotation_state, review_state, flags, labels = self.file_workspace_state(
+            image_path, include_labels=True
         )
         item.setData(FILE_ANNOTATION_STATE_ROLE, annotation_state)
         item.setData(FILE_REVIEW_STATE_ROLE, review_state)
         item.setData(FILE_PERSISTENCE_FLAGS_ROLE, flags)
-        item.setData(FILE_CATEGORY_LABELS_ROLE, tuple(self.file_annotation_labels(image_path)))
+        item.setData(FILE_CATEGORY_LABELS_ROLE, tuple(labels))
         quality_result = self._quality_result_for_path(image_path)
         from labelimg.image_tools import quality_finding_text
         quality_findings = tuple(
@@ -1403,8 +1390,12 @@ class FileActionsMixin(ProgressiveImageActions):
         )
         item.setToolTip('\n'.join(details))
         if refresh_view:
-            self.apply_file_list_view()
+            self._refresh_status_projection()
 
+    def _refresh_status_projection(self):
+        state = self.file_list_controls.state
+        if state.filter_active or state.sort_key != 'name':
+            self.apply_file_list_view()
 
     def refresh_file_list_statuses(self):
         selected_paths = set(self.selected_file_paths())

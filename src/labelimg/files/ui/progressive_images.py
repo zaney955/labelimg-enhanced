@@ -16,6 +16,9 @@ class NavigationImageCache(DecodedImageCache):
         self._full_lock = threading.Lock()
         self._warmup = PreviewWarmup(disk)
 
+    def cancel_directory_preparation(self):
+        self._warmup.cancel()
+
     def prepare_directory(self, paths):
         self._warmup.submit(paths, self.preview_size)
 

@@ -1,7 +1,7 @@
 """Qt-free file-list state, queries, and projections."""
 
 from dataclasses import dataclass
-from functools import cached_property, cmp_to_key
+from functools import cached_property
 from bisect import bisect_left, bisect_right
 import os
 
@@ -10,7 +10,10 @@ from labelimg.files.application.discovery import relative_image_sort_key
 
 def relative_path_parts(path, root):
     absolute = os.path.abspath(os.fspath(path))
-    if root:
+    prefix = os.fspath(root).rstrip(os.sep) + os.sep if root else None
+    if prefix and absolute.startswith(prefix):
+        relative = absolute[len(prefix):]
+    elif root:
         try:
             relative = os.path.relpath(absolute, os.path.abspath(root))
         except ValueError:
@@ -108,18 +111,6 @@ class FileListProjection:
         by_path = {item.path: item for item in items}
         if len(by_path) != len(items):
             raise ValueError("file-list projection paths must be unique")
-        path_keys = {}
-
-        def path_key(path):
-            if path not in path_keys:
-                path_keys[path] = relative_image_sort_key(path, root or os.curdir)
-            return path_keys[path]
-
-        def path_compare(left, right):
-            left_key = path_key(left)
-            right_key = path_key(right)
-            return (left_key > right_key) - (left_key < right_key)
-
         def primary(path):
             item = by_path[path]
             if query.sort_key == "annotation":
@@ -133,19 +124,6 @@ class FileListProjection:
                     return float("-inf")
             return 0
 
-        def compare(left, right):
-            if query.sort_key == "name":
-                comparison = path_compare(left, right)
-                return -comparison if query.descending else comparison
-            left_primary = primary(left)
-            right_primary = primary(right)
-            comparison = (left_primary > right_primary) - (
-                left_primary < right_primary
-            )
-            if comparison:
-                return -comparison if query.descending else comparison
-            return path_compare(left, right)
-
         if presorted:
             ordered = tuple(by_path)
         elif query.sort_key == "name":
@@ -157,7 +135,9 @@ class FileListProjection:
                 reverse=query.descending,
             ))
         else:
-            ordered = tuple(sorted(by_path, key=cmp_to_key(compare)))
+            # Stable primary sort keeps natural names ascending even for descending states.
+            names = sorted(by_path, key=lambda path: relative_image_sort_key(path, root or os.curdir))
+            ordered = tuple(sorted(names, key=primary, reverse=query.descending))
         visible = tuple(
             path
             for path in ordered

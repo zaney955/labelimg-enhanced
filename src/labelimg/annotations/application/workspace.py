@@ -1,5 +1,6 @@
 """Directory-level annotation paths, status, and candidate labels."""
 
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 import hashlib
@@ -40,7 +41,7 @@ from labelimg.annotations.infrastructure.storage import (
     ResourceFingerprint,
     fingerprint_path,
 )
-from labelimg.annotations.application.yolo_vocabulary import plan_yolo_vocabulary, shared_yolo_classes_path
+from labelimg.annotations.application.yolo_vocabulary import YoloMappingIndex, plan_yolo_vocabulary, shared_yolo_classes_path
 
 
 @dataclass(frozen=True)
@@ -122,10 +123,17 @@ class AnnotationWorkspace:
         self._create_ml_paths_by_image_name = {}
         self._create_ml_paths_by_match_key = {}
         self._create_ml_resource_keys = set()
+        self._sources_by_match = {}
+        self._paths_by_stem = {}
+        self._yolo_stems_by_mapping = {}
+        self._sources_by_stem = {}
+        self._records_by_collection = {}
+        self._candidate_counts = None
         self._create_ml_labels_by_record = {}
         self._create_ml_status_by_record = {}
         self._ambiguous_create_ml_records = set()
         self._in_memory_labels_by_image = {}
+        self._mapping_index = YoloMappingIndex()
         self._yolo_vocabulary = []
         self._scanned_directory = None
 
@@ -154,83 +162,61 @@ class AnnotationWorkspace:
 
     @property
     def candidate_labels(self):
-        discovered = set()
-        memory_path_keys = {
-            path_key
-            for path_key, _image_name, _labels
-            in self._in_memory_labels_by_image.values()
-        }
-        selected = {
-            _cache_key(path)
-            for path in self._active_paths.values()
-        }
-        selected_stems = {
-            _cache_key(os.path.splitext(path)[0])
-            for path in self._active_paths.values()
-        }
-        for path_key, labels in self._labels_by_path.items():
-            if (
-                path_key in memory_path_keys
-                and path_key not in self._create_ml_resource_keys
-            ):
-                continue
-            if path_key in self._create_ml_resource_keys:
-                continue
-            if (
-                _cache_key(os.path.splitext(path_key)[0])
-                in selected_stems
-                and path_key not in selected
-            ):
-                continue
-            if (
-                path_key in self._ambiguous_annotation_paths
-                and path_key not in selected
-            ):
-                continue
-            discovered.update(labels)
-        memory_sources = {
-            (path_key, image_name)
-            for path_key, image_name, _labels
-            in self._in_memory_labels_by_image.values()
-        }
-        selected_create_ml_sources = set()
-        for image_key, path in self._active_paths.items():
-            if not str(path).lower().endswith(
-                AnnotationFormat.CREATE_ML.extension
-            ):
-                continue
-            path_key = _cache_key(path)
-            selected_create_ml_sources.update(
-                source
-                for source in self._create_ml_labels_by_record
-                if source[0] == path_key
-                and CreateMLRecordIdentity(
-                    path, source[1]
-                ).matches(image_key)
+        # Count each unambiguous stored source once. Activating another image
+        # only changes the small overlay of selected and retained documents.
+        if self._candidate_counts is None:
+            base = Counter()
+            for key, labels in self._labels_by_path.items():
+                if key not in self._create_ml_resource_keys and key not in self._ambiguous_annotation_paths:
+                    base.update(labels)
+            for source, labels in self._create_ml_labels_by_record.items():
+                if (source not in self._ambiguous_create_ml_records
+                        and source[0] not in self._ambiguous_annotation_paths):
+                    base.update(labels)
+            self._candidate_counts = base
+        counts = self._candidate_counts.copy()
+        memory = self._in_memory_labels_by_image.values()
+        hidden = {path for path, _, _ in memory}
+        hidden_records = {(path, name) for path, name, _ in memory}
+        selected = {_cache_key(path) for path in self._active_paths.values()}
+        selected_records = set()
+        for key in selected:
+            stem = os.path.splitext(key)[0]
+            for fmt in AnnotationFormat:
+                sibling = stem + fmt.extension
+                if sibling not in selected and sibling in self._labels_by_path:
+                    hidden.add(sibling)
+        for key in hidden - self._create_ml_resource_keys - self._ambiguous_annotation_paths:
+            counts.subtract(self._labels_by_path.get(key, ()))
+        for key in (selected & self._ambiguous_annotation_paths) - hidden:
+            if key not in self._create_ml_resource_keys:
+                counts.update(self._labels_by_path.get(key, ()))
+        for image, path in self._active_paths.items():
+            key = _cache_key(path)
+            if key in self._create_ml_resource_keys:
+                selected_records.update(self._matching_sources(key, image))
+        for source in hidden_records:
+            if (source not in self._ambiguous_create_ml_records
+                    and source[0] not in self._ambiguous_annotation_paths):
+                counts.subtract(self._create_ml_labels_by_record.get(source, ()))
+        for key in selected & self._ambiguous_annotation_paths:
+            selected_records.update(
+                (key, name) for name, _ in self._records_by_collection.get(key, ())
+                if (key, name) not in self._ambiguous_create_ml_records
             )
-        for source, labels in self._create_ml_labels_by_record.items():
-            if (
-                source not in memory_sources
-                and not (
-                    source in self._ambiguous_create_ml_records
-                    and source not in selected_create_ml_sources
-                )
-                and not (
-                    source[0] in self._ambiguous_annotation_paths
-                    and source[0] not in selected
-                )
-            ):
-                discovered.update(labels)
-        for _path_key, _image_name, labels in (
-            self._in_memory_labels_by_image.values()
-        ):
-            discovered.update(labels)
-        return tuple(
-            sorted(
-                discovered,
-                key=lambda label: (label.casefold(), label),
-            )
-        )
+        for source in selected_records - hidden_records:
+            if (source in self._ambiguous_create_ml_records
+                    or source[0] in self._ambiguous_annotation_paths):
+                counts.update(self._create_ml_labels_by_record.get(source, ()))
+        for _, _, labels in memory:
+            counts.update(labels)
+        return tuple(sorted(+counts, key=lambda label: (label.casefold(), label)))
+
+    def _matching_sources(self, path_key, image):
+        return {
+            source for key in _image_match_keys(image)
+            for source in self._sources_by_match.get((path_key, key), ())
+        }
 
     def set_image_dir(self, image_dir):
         new_value = os.path.abspath(os.fspath(image_dir)) if image_dir else None
@@ -246,6 +232,7 @@ class AnnotationWorkspace:
         )
         if new_value != self._save_dir:
             self._approved_yolo_mappings.clear()
+            self._candidate_counts = None
             self._active_paths.clear()
             self._confirmed_paths.clear()
             self._ambiguous_annotation_paths.clear()
@@ -296,7 +283,25 @@ class AnnotationWorkspace:
         """Retain approved sources when refreshing the same workspace session."""
         self._approved_yolo_mappings.update(workspace._approved_yolo_mappings)
 
-    def labels_for_image(self, image_path):
+    def row_details(self, image_path):
+        """Read a single consistent row from the directory index."""
+        choices = self.document_choices(image_path)
+        if not self._path_covered_by_scan(self._save_dir or image_path):
+            stored = self.entry(image_path).status
+        else:
+            statuses = []
+            for choice in choices:
+                path = choice.annotation_path
+                key = _cache_key(path)
+                status = self._status_by_path.get(key)
+                if key in self._create_ml_resource_keys and not (status and status.invalid):
+                    status = self._create_ml_status_for_image(path, image_path)
+                if status is not None:
+                    statuses.append(status)
+            stored = statuses[0] if len(statuses) == 1 else _merge_statuses(statuses)
+        return stored, choices, self.labels_for_image(image_path, choices)
+
+    def labels_for_image(self, image_path, choices=None):
         """Labels in the retained/active document, never a union of formats."""
         image_key = _cache_key(image_path)
         retained = self._in_memory_labels_by_image.get(image_key)
@@ -304,7 +309,8 @@ class AnnotationWorkspace:
             return retained[2]
         path = self.active_document_path(image_path)
         if path is None:
-            choices = self.document_choices(image_path)
+            if choices is None:
+                choices = self.document_choices(image_path)
             if len(choices) != 1:
                 return frozenset()
             path = choices[0].annotation_path
@@ -465,7 +471,32 @@ class AnnotationWorkspace:
             ))
         return tuple(choices)
 
-    def refresh_document_choices(self, image_path):
+    def yolo_stems_for_mapping(self, path):
+        return frozenset(self._yolo_stems_by_mapping.get(_cache_key(path), ()))
+
+    def _index_yolo_sources(self, path, candidates):
+        stem = _filename_stem(path)
+        for candidate in candidates:
+            self._yolo_stems_by_mapping.setdefault(_cache_key(candidate), set()).add(stem)
+
+    def refresh_collection(self, path):
+        """Return old and new image references, including removed records."""
+        names = set(self.collection_references(path))
+        key = _cache_key(path)
+        try:
+            modified = os.stat(path).st_mtime_ns
+        except FileNotFoundError:
+            self._forget_path(path)
+        else:
+            status = AnnotationDocument.inspect(path)
+            self._modified_ns_by_path[key] = modified
+            self._status_by_path[key] = status
+            self._replace_labels(key, status.labels)
+            self._record_create_ml_resource(path)
+            names.update(self.collection_references(path))
+        return names
+
+    def refresh_document_choices(self, image_path, *, refreshed=None):
         """Refresh only the document paths relevant to one image."""
         image_path = os.path.abspath(os.fspath(image_path))
         paths = set(self._document_paths_for_image(image_path))
@@ -476,12 +507,14 @@ class AnnotationWorkspace:
             paths.update(self._create_ml_paths_by_match_key.get(match_key, ()))
         for annotation_path in paths:
             path_key = _cache_key(annotation_path)
+            if refreshed is not None:
+                if path_key in refreshed:
+                    continue
+                refreshed.add(path_key)
             try:
                 stat = os.stat(annotation_path)
             except FileNotFoundError:
-                self._modified_ns_by_path.pop(path_key, None)
-                self._labels_by_path.pop(path_key, None)
-                self._status_by_path.pop(path_key, None)
+                self._forget_path(annotation_path)
                 continue
             self.validate_annotation_resource(annotation_path)
             status = AnnotationDocument.inspect(
@@ -490,7 +523,10 @@ class AnnotationWorkspace:
             )
             self._modified_ns_by_path[path_key] = stat.st_mtime_ns
             self._status_by_path[path_key] = status
-            self._labels_by_path[path_key] = set(status.labels)
+            self._replace_labels(path_key, status.labels)
+            if annotation_path.lower().endswith(AnnotationFormat.YOLO.extension):
+                root = yolo_dataset_root(annotation_path, self._save_dir or self._image_dir)
+                self._index_yolo_sources(annotation_path, yolo_class_candidates(annotation_path, root))
             if annotation_path.lower().endswith(
                 AnnotationFormat.CREATE_ML.extension
             ):
@@ -500,13 +536,9 @@ class AnnotationWorkspace:
     def _path_covered_by_scan(self, path):
         if not self._scanned_directory:
             return False
-        try:
-            return os.path.commonpath((
-                self._scanned_directory,
-                _cache_key(path),
-            )) == self._scanned_directory
-        except ValueError:
-            return False
+        key = _cache_key(path)
+        root = self._scanned_directory
+        return key == root or key.startswith(root.rstrip(os.sep) + os.sep)
 
     def select_active_document(self, image_path, annotation_path):
         choices = self.document_choices(image_path)
@@ -633,7 +665,7 @@ class AnnotationWorkspace:
         vocabulary = None
         if annotation_format is AnnotationFormat.YOLO:
             vocabulary = plan_yolo_vocabulary(
-                annotation_path, save_dir=self._save_dir, image_dir=self._image_dir,
+                annotation_path, index=self._mapping_index, save_dir=self._save_dir, image_dir=self._image_dir,
                 reserved=(*self.yolo_vocabulary, *document.class_names),
                 labels=tuple(box.label for box in document.boxes),
             )
@@ -665,6 +697,16 @@ class AnnotationWorkspace:
             resources=resource_bindings,
             payload=document,
         )
+        def validate_sources(precommit):
+            if precommit is not None:
+                precommit()
+            if vocabulary:
+                root = os.path.dirname(vocabulary.shared_path)
+                known = {_cache_key(path) for path in expected}
+                for path in self._mapping_index.discover(root):
+                    if _cache_key(path) not in known:
+                        raise AnnotationDocumentError("New class mapping: %s" % path)
+
         storage_result = self._storage.save(
             request,
             lambda _request: self._writer.write(
@@ -680,7 +722,7 @@ class AnnotationWorkspace:
                         _cache_key(resource)
                     ) is not None
                 },
-                precommit=_request.precommit,
+                precommit=(lambda: validate_sources(_request.precommit)) if vocabulary else _request.precommit,
                 **({"shared_classes_path": vocabulary.shared_path} if vocabulary else {}),
             ),
         )
@@ -835,6 +877,12 @@ class AnnotationWorkspace:
             for key, value in self._resource_bytes.items()
             if key in self._held_resources
         }
+        self._candidate_counts = None
+        self._records_by_collection.clear()
+        self._sources_by_match.clear()
+        self._paths_by_stem.clear()
+        self._yolo_stems_by_mapping.clear()
+        self._sources_by_stem.clear()
         self._labels_by_path.clear()
         self._indexed_yolo_mappings.clear()
         self._status_by_path.clear()
@@ -851,15 +899,17 @@ class AnnotationWorkspace:
         self._create_ml_labels_by_record.clear()
         self._create_ml_status_by_record.clear()
         format_paths_by_stem = {}
-        annotation_paths_by_filename_stem = {}
+        annotation_paths_by_filename_stem = self._paths_by_stem
         annotation_paths = []
         resource_paths = set()
         class_candidates_by_directory = {}
         for root, _directories, filenames in os.walk(directory, onerror=onerror):
+            if progress is not None:
+                progress()
             for filename in filenames:
                 if progress is not None:
                     progress()
-                path = os.path.abspath(os.path.join(root, filename))
+                path = os.path.join(root, filename)
                 if is_yolo_class_table(path):
                     resource_paths.add(path)
                     continue
@@ -875,8 +925,9 @@ class AnnotationWorkspace:
                             path, yolo_dataset_root(path, self._save_dir or self._image_dir)
                         )
                     resource_paths.update(class_candidates_by_directory[root])
+                    self._index_yolo_sources(path, class_candidates_by_directory[root])
                 else:
-                    resource_paths.update(annotation_resources(annotation_format, path))
+                    resource_paths.add(path)
 
         contents = {}
         for resource in resource_paths:
@@ -884,8 +935,8 @@ class AnnotationWorkspace:
                 progress()
             key = _cache_key(resource)
             try:
-                stat = os.stat(resource)
                 with open(resource, "rb") as source:
+                    stat = os.fstat(source.fileno())
                     content = source.read()
             except FileNotFoundError:
                 contents[key] = None
@@ -905,6 +956,8 @@ class AnnotationWorkspace:
                 self._resource_bytes[key] = content
 
         for resource in resource_paths:
+            if progress is not None:
+                progress()
             if os.path.basename(resource).casefold() != "classes.txt":
                 continue
             content = contents.get(_cache_key(resource))
@@ -918,65 +971,67 @@ class AnnotationWorkspace:
 
         classes_by_directory = {}
         for annotation_path, annotation_format in annotation_paths:
-                path_key = _cache_key(annotation_path)
-                content = contents.get(path_key)
-                if content is None:
-                    continue
-                related = {}
-                if annotation_format is AnnotationFormat.YOLO:
-                    try:
-                        label_dir = os.path.dirname(annotation_path)
-                        if label_dir not in classes_by_directory:
-                            mapping = resolve_yolo_classes(
-                                annotation_path,
-                                candidates=class_candidates_by_directory[label_dir],
-                                dataset_root=yolo_dataset_root(annotation_path, self._save_dir or self._image_dir),
-                                read_content=lambda path: contents.get(_cache_key(path)),
-                                allow_missing=True,
-                            )
-                            classes_by_directory[label_dir] = mapping.names
-                            if mapping.requires_confirmation:
-                                self._indexed_yolo_mappings[(mapping.source, mapping.content_digest)] = mapping
-                        classes = classes_by_directory[label_dir]
-                        self.reserve_yolo_labels(classes)
-                        related["classes.txt"] = "\n".join(classes).encode("utf8")
-                    except AnnotationDocumentError:
-                        related["classes.txt"] = b""
-                status = AnnotationDocument.inspect_content(
-                    annotation_path,
-                    content,
-                    related_content=related,
+            if progress is not None:
+                progress()
+            path_key = _cache_key(annotation_path)
+            content = contents.get(path_key)
+            if content is None:
+                continue
+            related = {}
+            if annotation_format is AnnotationFormat.YOLO:
+                try:
+                    label_dir = os.path.dirname(annotation_path)
+                    if label_dir not in classes_by_directory:
+                        mapping = resolve_yolo_classes(
+                            annotation_path,
+                            candidates=class_candidates_by_directory[label_dir],
+                            dataset_root=yolo_dataset_root(annotation_path, self._save_dir or self._image_dir),
+                            read_content=lambda path: contents.get(_cache_key(path)),
+                            allow_missing=True,
+                        )
+                        classes_by_directory[label_dir] = mapping.names
+                        if mapping.requires_confirmation:
+                            self._indexed_yolo_mappings[(mapping.source, mapping.content_digest)] = mapping
+                    classes = classes_by_directory[label_dir]
+                    self.reserve_yolo_labels(classes)
+                    related["classes.txt"] = "\n".join(classes).encode("utf8")
+                except AnnotationDocumentError:
+                    related["classes.txt"] = b""
+            status = AnnotationDocument.inspect_content(
+                annotation_path,
+                content,
+                related_content=related,
+            )
+            path_key = _cache_key(annotation_path)
+            self._status_by_path[path_key] = status
+            self._labels_by_path[path_key] = set(
+                status.labels
+            )
+            if annotation_format is AnnotationFormat.CREATE_ML:
+                self._record_create_ml_resource(
+                    annotation_path, content=content
                 )
-                path_key = _cache_key(annotation_path)
-                self._status_by_path[path_key] = status
-                self._labels_by_path[path_key] = set(
-                    status.labels
-                )
-                if annotation_format is AnnotationFormat.CREATE_ML:
-                    self._record_create_ml_resource(
-                        annotation_path, content=content
-                    )
-                stem_key = _cache_key(
-                    os.path.splitext(annotation_path)[0]
-                )
-                format_paths_by_stem.setdefault(
-                    stem_key,
-                    set(),
-                ).add(path_key)
-                annotation_paths_by_filename_stem.setdefault(
-                    os.path.splitext(
-                        os.path.basename(annotation_path)
-                    )[0].casefold(),
-                    set(),
-                ).add(path_key)
+            stem_key = _cache_key(
+                os.path.splitext(annotation_path)[0]
+            )
+            format_paths_by_stem.setdefault(
+                stem_key,
+                set(),
+            ).add(path_key)
+            annotation_paths_by_filename_stem.setdefault(
+                os.path.splitext(
+                    os.path.basename(annotation_path)
+                )[0].casefold(),
+                set(),
+            ).add(path_key)
         for paths in format_paths_by_stem.values():
             if len(paths) > 1:
                 self._ambiguous_annotation_paths.update(paths)
         for source in self._create_ml_labels_by_record:
+            if progress is not None:
+                progress()
             source_path, image_name = source
-            image_stem = os.path.splitext(
-                os.path.basename(image_name)
-            )[0].casefold()
+            image_stem = _filename_stem(image_name)
             competing_paths = {
                 path
                 for path in annotation_paths_by_filename_stem.get(
@@ -990,7 +1045,7 @@ class AnnotationWorkspace:
         self._scanned_directory = _cache_key(directory)
         return self.candidate_labels
 
-    def adopt_index(self, indexed_workspace):
+    def adopt_index(self, indexed_workspace, *, take_ownership=False):
         """Adopt a completed session index without replacing live edit state."""
         for mapping in indexed_workspace._indexed_yolo_mappings.values():
             self.confirm_class_mapping(mapping)
@@ -1004,6 +1059,12 @@ class AnnotationWorkspace:
             for key in self._held_resources
         }
         for name in (
+            "_paths_by_stem",
+            "_yolo_stems_by_mapping",
+            "_sources_by_stem",
+            "_sources_by_match",
+            "_records_by_collection",
+            "_candidate_counts",
             "_labels_by_path",
             "_status_by_path",
             "_modified_ns_by_path",
@@ -1020,9 +1081,15 @@ class AnnotationWorkspace:
             "_scanned_directory",
         ):
             value = getattr(indexed_workspace, name)
-            if isinstance(value, dict):
+            if take_ownership:
+                # The worker has finished building this snapshot and will never
+                # publish or mutate it again. Detach it without a GUI-thread copy.
+                setattr(indexed_workspace, name, type(value)() if isinstance(value, (dict, set, list)) else None)
+            elif isinstance(value, Counter):
+                value = value.copy()
+            elif isinstance(value, dict):
                 value = {
-                    key: set(item) if isinstance(item, set) else item
+                    key: item.copy() if isinstance(item, (set, list)) else item
                     for key, item in value.items()
                 }
             elif isinstance(value, set):
@@ -1037,6 +1104,37 @@ class AnnotationWorkspace:
         self._resource_bytes.update(held_bytes)
         return self.candidate_labels
 
+    def _refresh_ambiguity(self, stem):
+        """Reconsider only competing documents with the affected image name."""
+        paths = self._paths_by_stem.get(stem, set())
+        sources = self._sources_by_stem.get(stem, set())
+        self._ambiguous_annotation_paths.difference_update(paths)
+        self._ambiguous_create_ml_records.difference_update(sources)
+        if len(paths) > 1:
+            counts = Counter(os.path.splitext(path)[0] for path in paths)
+            self._ambiguous_annotation_paths.update(
+                path for path in paths if counts[os.path.splitext(path)[0]] > 1
+            )
+        for source in sources:
+            competing = paths - {source[0]}
+            if competing:
+                self._ambiguous_create_ml_records.add(source)
+                self._ambiguous_annotation_paths.update(competing)
+        self._candidate_counts = None
+
+    def _replace_labels(self, key, labels):
+        stem = _filename_stem(key)
+        paths = self._paths_by_stem.setdefault(stem, set())
+        if key not in paths:
+            paths.add(key)
+            if len(paths) > 1 or stem in self._sources_by_stem:
+                self._refresh_ambiguity(stem)
+        if (self._candidate_counts is not None and key not in self._create_ml_resource_keys
+                and key not in self._ambiguous_annotation_paths):
+            self._candidate_counts.subtract(self._labels_by_path.get(key, ()))
+            self._candidate_counts.update(labels)
+        self._labels_by_path[key] = set(labels)
+
     def record(self, annotation_path, labels):
         if str(annotation_path).lower().endswith(
             AnnotationFormat.CREATE_ML.extension
@@ -1044,11 +1142,11 @@ class AnnotationWorkspace:
             self._status_by_path.pop(_cache_key(annotation_path), None)
             self._record_create_ml_resource(annotation_path)
             return self.candidate_labels
-        self._labels_by_path[_cache_key(annotation_path)] = {
+        self._replace_labels(_cache_key(annotation_path), {
             label.strip()
             for label in labels
             if label and label.strip()
-        }
+        })
         return self.candidate_labels
 
     def record_document(self, image_path, annotation_path, labels):
@@ -1072,14 +1170,7 @@ class AnnotationWorkspace:
             AnnotationFormat.CREATE_ML.extension
         ):
             path_key = _cache_key(annotation_path)
-            matching_sources = [
-                source
-                for source in self._create_ml_labels_by_record
-                if source[0] == path_key
-                and CreateMLRecordIdentity(
-                    annotation_path, source[1]
-                ).matches(image_path)
-            ]
+            matching_sources = tuple(self._matching_sources(path_key, image_path))
             record_key = (
                 matching_sources[0][1]
                 if len(matching_sources) == 1
@@ -1100,18 +1191,65 @@ class AnnotationWorkspace:
         )
         return self.candidate_labels
 
+    def collection_references(self, path):
+        return tuple(name for name, _ in self._records_by_collection.get(_cache_key(path), ()))
+
+    def _forget_path(self, path):
+        key = _cache_key(path)
+        if key in self._create_ml_resource_keys:
+            self._forget_collection(path)
+        if key in self._labels_by_path:
+            self._replace_labels(key, ())
+            self._labels_by_path.pop(key)
+        stem = _filename_stem(key)
+        paths = self._paths_by_stem.get(stem)
+        if paths and key in paths:
+            paths.remove(key)
+            self._ambiguous_annotation_paths.discard(key)
+            if paths or stem in self._sources_by_stem:
+                self._refresh_ambiguity(stem)
+            if not paths:
+                self._paths_by_stem.pop(stem)
+        self._status_by_path.pop(key, None)
+        self._modified_ns_by_path.pop(key, None)
+
+    def _forget_collection(self, path):
+        key = _cache_key(path)
+        self._candidate_counts = None
+        self._create_ml_resource_keys.discard(key)
+        for name, matches in self._records_by_collection.pop(key, ()):
+            source = (key, name)
+            self._create_ml_labels_by_record.pop(source, None)
+            self._create_ml_status_by_record.pop(source, None)
+            self._ambiguous_create_ml_records.discard(source)
+            stem = _filename_stem(name)
+            sources = self._sources_by_stem.get(stem)
+            if sources:
+                sources.discard(source)
+                if not sources:
+                    self._sources_by_stem.pop(stem)
+                if stem in self._paths_by_stem:
+                    self._refresh_ambiguity(stem)
+            for match in matches:
+                self._sources_by_match.pop((key, match), None)
+                self._create_ml_status_by_record.pop((key, match), None)
+            for index, keys in (
+                (self._create_ml_paths_by_image_name, (name,)),
+                (self._create_ml_paths_by_match_key, matches),
+            ):
+                for lookup in keys:
+                    paths = index.get(lookup)
+                    if paths:
+                        paths.difference_update({p for p in paths if _cache_key(p) == key})
+                        if not paths:
+                            index.pop(lookup)
+
     def _record_create_ml_resource(self, annotation_path, content=None):
         path = os.path.abspath(os.fspath(annotation_path))
         path_key = _cache_key(path)
+        self._forget_collection(path)
         self._create_ml_resource_keys.add(path_key)
-        for source in tuple(self._create_ml_labels_by_record):
-            if source[0] == path_key:
-                self._create_ml_labels_by_record.pop(source, None)
-                self._create_ml_status_by_record.pop(source, None)
-        for paths in self._create_ml_paths_by_image_name.values():
-            paths.discard(path)
-        for paths in self._create_ml_paths_by_match_key.values():
-            paths.discard(path)
+        records = self._records_by_collection[path_key] = []
         try:
             # Even an invalid collection may identify images by reference.
             # Keep those links so opening them reports the validation error.
@@ -1123,6 +1261,16 @@ class AnnotationWorkspace:
             return
         for record in collection.records:
             image_name_key = record.identity.reference_key
+            matches = _create_ml_match_keys(path, record.reference)
+            records.append((image_name_key, matches))
+            stem = _filename_stem(image_name_key)
+            self._sources_by_stem.setdefault(stem, set()).add((path_key, image_name_key))
+            if stem in self._paths_by_stem:
+                self._refresh_ambiguity(stem)
+            for match in matches:
+                self._sources_by_match.setdefault((path_key, match), set()).add(
+                    (path_key, image_name_key)
+                )
             self._create_ml_paths_by_image_name.setdefault(
                 image_name_key, set()
             ).add(path)
@@ -1136,7 +1284,7 @@ class AnnotationWorkspace:
                 == os.path.splitext(os.path.basename(path))[0].casefold()
             )
             if not sidecar:
-                for match_key in _create_ml_match_keys(path, record.reference):
+                for match_key in matches:
                     self._create_ml_paths_by_match_key.setdefault(
                         match_key, set()
                     ).add(path)
@@ -1155,7 +1303,7 @@ class AnnotationWorkspace:
                 record.questioned,
                 frozenset(record.labels),
             )
-            for match_key in _create_ml_match_keys(path, record.reference):
+            for match_key in matches:
                 self._create_ml_status_by_record[
                     (path_key, match_key)
                 ] = self._create_ml_status_by_record[
@@ -1198,19 +1346,21 @@ class AnnotationWorkspace:
         )
 
     def _document_paths_for_image(self, image_path):
-        paths = list(self._paths_for_image(image_path))
-        for stem in self._annotation_stems_for_image(image_path):
-            for annotation_format in AnnotationFormat:
-                path = stem + annotation_format.extension
-                if path not in paths and os.path.isfile(path):
-                    paths.append(path)
+        paths = [
+            stem + fmt.extension
+            for stem in self._annotation_stems_for_image(image_path)
+            for fmt in AnnotationFormat
+            if fmt is not AnnotationFormat.YOLO or not is_yolo_class_table(stem + fmt.extension)
+        ]
+        if not self._create_ml_paths_by_match_key:
+            return tuple(paths)
         matched = set()
         for key in _image_match_keys(image_path):
             matched.update(self._create_ml_paths_by_match_key.get(key, ()))
         for path in sorted(matched, key=lambda value: value.casefold()):
             if path not in paths:
                 paths.append(path)
-        return tuple(path for path in paths if not is_yolo_class_table(path))
+        return tuple(paths)
 
     def _create_ml_status_for_image(self, annotation_path, image_path):
         path_key = _cache_key(annotation_path)
@@ -1331,17 +1481,19 @@ class AnnotationWorkspace:
             )
         removed = []
         for annotation_path in self._paths_for_image(image_path):
+            if is_yolo_class_table(annotation_path):
+                continue
             if os.path.isfile(annotation_path):
+                ensure_annotation_owner(image_path, annotation_path, self._save_dir, self._image_dir)
                 remover(annotation_path)
                 removed.append(annotation_path)
-            self._labels_by_path.pop(
-                _cache_key(annotation_path),
-                None,
-            )
+            self._forget_path(annotation_path)
         return tuple(removed)
 
     def _paths_for_image(self, image_path):
         stems = self._annotation_stems_for_image(image_path)
+        if len(stems) == 1:
+            return tuple(stems[0] + fmt.extension for fmt in AnnotationFormat)
         return tuple(
             next(
                 (stem + annotation_format.extension for stem in stems
@@ -1426,6 +1578,10 @@ def ensure_annotation_owner(image_path, annotation_path, save_dir=None, image_di
                 owners.append(str(candidate))
     if len(owners) > 1:
         raise AnnotationDocumentError("Ambiguous annotation %s: %s" % (target, ", ".join(owners)))
+
+
+def _filename_stem(path):
+    return os.path.splitext(os.path.basename(path.replace("\\", "/")))[0].casefold()
 
 
 def _cache_key(path):

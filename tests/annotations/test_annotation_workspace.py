@@ -41,6 +41,27 @@ class AnnotationWorkspaceTest(unittest.TestCase):
             questioned=questioned,
         )
 
+    def test_first_save_after_empty_scan_is_immediately_selectable(self):
+        with tempfile.TemporaryDirectory() as root:
+            workspace = AnnotationWorkspace(save_dir=root)
+            workspace.scan(root)
+            workspace.save(self.document(), AnnotationFormat.PASCAL_VOC)
+            self.assertEqual(len(workspace.document_choices(self.image_path)), 1)
+            loaded = workspace.load_for_image(self.image_path, self.image)
+            self.assertEqual(loaded.document.boxes[0].label, "cat")
+
+    def test_nested_yolo_scan_keeps_the_requested_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            for split in ("train", "val"):
+                folder = os.path.join(root, split)
+                os.makedirs(folder)
+                with open(os.path.join(folder, 'a.txt'), 'w') as stream:
+                    stream.write('0 0.5 0.5 0.1 0.1')
+            workspace = AnnotationWorkspace(save_dir=root)
+            workspace.scan(root)
+            with patch('os.walk', side_effect=AssertionError('already indexed')):
+                workspace.scan(root, force=False)
+
     def test_entry_resolves_all_format_paths_in_save_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             workspace = AnnotationWorkspace(save_dir=directory)
@@ -709,6 +730,12 @@ class AnnotationWorkspaceTest(unittest.TestCase):
             workspace.scan(directory)
             self.assertEqual(workspace.candidate_labels, ("dog",))
 
+            os.rename(collection, collection + ".backup")
+            workspace.refresh_collection(collection)
+            self.assertEqual(workspace.candidate_labels, ("bird",))
+            os.rename(collection + ".backup", collection)
+            workspace.refresh_collection(collection)
+            self.assertEqual(workspace.candidate_labels, ("dog",))
             workspace.select_active_document(first, first_xml)
             self.assertEqual(workspace.candidate_labels, ("bird", "dog"))
 

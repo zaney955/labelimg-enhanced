@@ -26,6 +26,13 @@ class PreviewWarmup:
                 self._thread.start()
             self._condition.notify_all()
 
+    def cancel(self):
+        """Retire speculative work without invalidating demand-loaded pixels."""
+        with self._condition:
+            self._generation += 1
+            self._pending = None
+            self._condition.notify_all()
+
     def shutdown(self):
         with self._condition:
             self._stopped = True
@@ -52,7 +59,12 @@ class PreviewWarmup:
                 self._active = True
             self._disk.prune()
             cancelled = lambda: self._stopped or generation != self._generation
-            for path in paths:
+            for index, path in enumerate(paths):
+                # Qt header probes on small PNGs can run back-to-back while
+                # holding the interpreter lock. Give queued UI work a turn.
+                if index and index % 32 == 0:
+                    with self._condition:
+                        self._condition.wait(timeout=0.001)
                 if cancelled():
                     break
                 try:

@@ -3,6 +3,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 import os.path
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 
 
@@ -41,6 +42,9 @@ from labelimg.canvas import detect_near_duplicate_clusters
 from labelimg.annotations.infrastructure.storage import AnnotationStorageConflict, fingerprint_path
 from labelimg.platform.text import native_text as ustr
 from labelimg.workbench.support import document_format_name, read_image as read
+
+
+_SNAPSHOT_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="annotation-watch")
 
 
 class AnnotationActionsMixin:
@@ -120,8 +124,12 @@ class AnnotationActionsMixin:
         self._annotation_live_sync_timer.setSingleShot(True)
         self._annotation_live_sync_timer.setInterval(400)
         self._annotation_live_sync_timer.timeout.connect(
-            self._process_external_annotation_change
+            self._start_annotation_directory_check
         )
+        self._annotation_check_timer = QTimer(self)
+        self._annotation_check_timer.setInterval(20)
+        self._annotation_check_timer.timeout.connect(self._finish_annotation_directory_check)
+        self._annotation_check = None
         self._annotation_watch_image = None
         self._annotation_watch_target = None
         self._annotation_known_choices = ()
@@ -164,7 +172,8 @@ class AnnotationActionsMixin:
         if directory != self._annotation_watch_directory:
             self._annotation_watch_directory = directory
             self._annotation_directory_snapshot = (
-                self._snapshot_annotation_directory(directory, resources)
+                _SNAPSHOT_POOL.submit(self._snapshot_annotation_directory, directory, resources)
+                if len(self.m_img_list) > 256 else self._snapshot_annotation_directory(directory, resources)
             )
         paths = []
         if os.path.isdir(directory):
@@ -209,23 +218,62 @@ class AnnotationActionsMixin:
                     stat = entry.stat()
                 except OSError:
                     continue
-                snapshot[os.path.abspath(entry.path)] = (
+                snapshot[entry.path] = (
                     stat.st_size,
                     stat.st_mtime_ns,
                 )
         return snapshot
 
-    def _changed_annotation_directory_paths(self):
+    def _start_annotation_directory_check(self):
+        directory = self._annotation_watch_directory
+        target = self._annotation_watch_target
+        if not directory or not target:
+            return
+        if self._annotation_check is not None:
+            self._annotation_live_sync_timer.start()
+            return
+        snapshot = self._snapshot_annotation_directory
+
+        def check():
+            resources = annotation_resources(AnnotationFormat.from_path(target), target)
+            return snapshot(directory, resources)
+
+        self._annotation_check = (
+            target, self._annotation_directory_snapshot, _SNAPSHOT_POOL.submit(check)
+        )
+        self._annotation_check_timer.start()
+
+    def _finish_annotation_directory_check(self):
+        target, baseline, future = self._annotation_check
+        if not future.done():
+            return
+        self._annotation_check = None
+        self._annotation_check_timer.stop()
+        if target != self._annotation_watch_target or baseline is not self._annotation_directory_snapshot:
+            self._annotation_live_sync_timer.start()
+            return
+        try:
+            snapshot = future.result()
+        except (OSError, AnnotationDocumentError):
+            self._annotation_live_sync_timer.start()
+            return
+        self._process_external_annotation_change(snapshot)
+
+    def _changed_annotation_directory_paths(self, current=None):
         directory = self._annotation_watch_directory
         if not directory:
             return ()
         previous = self._annotation_directory_snapshot
-        target = self._annotation_watch_target
-        resources = (
-            annotation_resources(AnnotationFormat.from_path(target), target)
-            if target else ()
-        )
-        current = self._snapshot_annotation_directory(directory, resources)
+        if isinstance(previous, Future):
+            # The single worker queues change snapshots behind the initial one.
+            previous = previous.result()
+        if current is None:
+            target = self._annotation_watch_target
+            resources = (
+                annotation_resources(AnnotationFormat.from_path(target), target)
+                if target else ()
+            )
+            current = self._snapshot_annotation_directory(directory, resources)
         self._annotation_directory_snapshot = current
         return tuple(sorted(
             path
@@ -236,59 +284,49 @@ class AnnotationActionsMixin:
     def _refresh_inactive_annotation_statuses(self, changed_paths):
         if not changed_paths:
             return
-        shared_change = any(
-            os.path.basename(path).casefold() in {"classes.txt", "data.yaml"}
-            or os.path.splitext(path)[1].casefold()
-            == AnnotationFormat.CREATE_ML.extension.casefold()
-            for path in changed_paths
-        )
-        changed_keys = {os.path.normcase(os.path.abspath(path)) for path in changed_paths}
-        current_image = (
-            os.path.normcase(os.path.abspath(self.file_path))
-            if self.file_path
-            else None
-        )
-        refreshed = False
-        for image_path in self.m_img_list:
-            image_path = os.path.abspath(image_path)
-            if os.path.normcase(image_path) == current_image:
+        workspace = self.annotation_workspace
+        index = getattr(self, '_images_by_stem', {})
+        affected = set()
+        refreshed = set()
+        collections_only = True
+        for path in changed_paths:
+            name = os.path.basename(path).casefold()
+            stem, suffix = os.path.splitext(name)
+            if name in {"classes.txt", "predefined_classes.txt", "data.yaml"}:
+                collections_only = False
+                stems = workspace.yolo_stems_for_mapping(path)
+                for image in (image for key in stems for image in index.get(key, ())):
+                    for choice in workspace.document_choices(image):
+                        if (choice.annotation_format is AnnotationFormat.YOLO and
+                                path in workspace.resources_for(choice.annotation_format, choice.annotation_path)):
+                            affected.add(image)
                 continue
-            candidates = {
-                stem + annotation_format.extension
-                for stem in annotation_stems_for_image(
-                    image_path, self.default_save_dir, self.dir_name
-                )
-                for annotation_format in AnnotationFormat
-            }
-            choices = self.annotation_workspace.document_choices(image_path)
-            candidates.update(choice.annotation_path for choice in choices)
-            if shared_change:
-                candidates.update(
-                    resource
-                    for choice in choices
-                    for resource in self.annotation_workspace.resources_for(
-                        choice.annotation_format, choice.annotation_path
-                    )
-                )
-            if not changed_keys.intersection(
-                os.path.normcase(path) for path in candidates
-            ):
-                continue
+            if suffix == AnnotationFormat.CREATE_ML.extension:
+                for reference in workspace.refresh_collection(path):
+                    key = os.path.splitext(reference.split("\\")[-1])[0].casefold()
+                    affected.update(index.get(key, ()))
+                refreshed.add(os.path.normcase(os.path.abspath(path)))
+            else:
+                collections_only = False
+            for image in index.get(stem, ()):
+                if any(os.path.normcase(candidate + suffix) == os.path.normcase(path)
+                       for candidate in annotation_stems_for_image(
+                           image, self.default_save_dir, self.dir_name)):
+                    affected.add(image)
+        affected.discard(self.file_path)
+        for image in affected:
             try:
-                self.annotation_workspace.confirm_image_class_mapping(image_path)
-                self.annotation_workspace.refresh_document_choices(image_path)
+                if not collections_only:
+                    workspace.confirm_image_class_mapping(image)
+                    workspace.refresh_document_choices(image, refreshed=refreshed)
             except YoloClassMappingDeclined:
                 raise
             except AnnotationDocumentError:
                 continue
-            self.update_file_list_item_status(
-                image_path,
-                refresh_view=False,
-            )
-            refreshed = True
-        if refreshed:
+            self.update_file_list_item_status(image, refresh_view=False)
+        if affected or refreshed:
             self.refresh_candidate_labels()
-            self.apply_file_list_view()
+            self._refresh_status_projection()
 
     def _annotation_resource_changed(self, _path):
         if (
@@ -327,7 +365,7 @@ class AnnotationActionsMixin:
             document.questioned,
         )
 
-    def _process_external_annotation_change(self):
+    def _process_external_annotation_change(self, snapshot=None):
         if (
             not self.file_path
             or self._annotation_watch_image != os.path.abspath(self.file_path)
@@ -340,7 +378,7 @@ class AnnotationActionsMixin:
         try:
             self.annotation_workspace.confirm_image_class_mapping(image_key)
             self._refresh_inactive_annotation_statuses(
-                self._changed_annotation_directory_paths()
+                self._changed_annotation_directory_paths(snapshot)
             )
         except YoloClassMappingDeclined:
             self._watch_current_annotation_document()
@@ -790,7 +828,7 @@ class AnnotationActionsMixin:
                 for box in self.annotation_editing.view.snapshot.boxes
             )
         if target:
-            self.annotation_workspace.record_document(
+            candidates = self.annotation_workspace.record_document(
                 self.file_path,
                 target,
                 (
@@ -799,7 +837,7 @@ class AnnotationActionsMixin:
                     if shape.label
                 ),
             )
-            self.refresh_candidate_labels()
+            self.refresh_candidate_labels(candidates)
         self.update_file_list_item_status(self.file_path)
         self.refresh_near_duplicate_clusters()
 
@@ -1284,21 +1322,23 @@ class AnnotationActionsMixin:
             return 'verified'
         return 'unreviewed'
 
-    def file_workspace_state(self, image_path):
+    def file_workspace_state(self, image_path, *, include_labels=False):
         """Project live dirty state or the latest indexed stored document."""
-        entry = self.annotation_workspace.entry(image_path)
-        choices = self.annotation_workspace.document_choices(image_path)
-        status = self._file_annotation_status(image_path, entry.status)
+        stored, choices, labels = self.annotation_workspace.row_details(image_path)
+        status = self._file_annotation_status(image_path, stored)
+        if status is not stored:
+            labels = status.labels
         review = (
             'questioned' if status.questioned
             else 'verified' if status.verified
             else 'unreviewed'
         )
-        return (
+        result = (
             'invalid' if status.invalid else 'annotated' if status.has_annotations else 'unannotated',
             review,
-            self.file_persistence_flags(image_path, choices=choices, invalid=entry.status.invalid),
+            self.file_persistence_flags(image_path, choices=choices, invalid=stored.invalid),
         )
+        return (*result, labels) if include_labels else result
 
     def file_annotation_labels(self, image_path):
         if self.annotation_editing.has_image(image_path):
@@ -1594,7 +1634,9 @@ class AnnotationActionsMixin:
 
 
     def refresh_near_duplicate_clusters(self):
-        clusters = detect_near_duplicate_clusters(self.canvas.shapes)
+        if not hasattr(self, '_near_duplicate_cache'):
+            self._near_duplicate_cache = {}
+        clusters = detect_near_duplicate_clusters(self.canvas.shapes, cache=self._near_duplicate_cache)
         image_key = self._near_duplicate_image_key()
         dismissals = self._near_duplicate_dismissals.setdefault(
             image_key,
@@ -2140,10 +2182,8 @@ class AnnotationActionsMixin:
         return tuple(flags)
 
 
-    def refresh_candidate_labels(self):
-        candidate_labels = list(
-            self.annotation_workspace.candidate_labels
-        )
+    def refresh_candidate_labels(self, labels=None):
+        candidate_labels = list(self.annotation_workspace.candidate_labels if labels is None else labels)
         self.default_category_selector.set_candidate_labels(candidate_labels)
         self.file_list_controls.set_available_categories(candidate_labels)
         if candidate_labels == self.candidate_labels:

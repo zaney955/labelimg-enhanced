@@ -45,6 +45,24 @@ class WorkspaceYoloVocabularyTest(unittest.TestCase):
     def files(self):
         return {path: path.read_bytes() for path in self.labels.rglob("*") if path.is_file()}
 
+    def test_new_mapping_appearing_during_staging_blocks_publication(self):
+        self.save('left', 'cat')
+        destination = self.labels / 'right/a.txt'
+        original = storage.save_document
+
+        def introduce_conflict(*args, **kwargs):
+            result = original(*args, **kwargs)
+            directory = self.labels / 'other'
+            directory.mkdir()
+            (directory / 'classes.txt').write_text('dog', encoding='utf8')
+            return result
+
+        with patch.object(storage, 'save_document', side_effect=introduce_conflict):
+            with self.assertRaises(AnnotationDocumentError):
+                self.save('right', 'cat')
+        self.assertFalse(destination.exists())
+        self.assertEqual((self.labels / 'other/classes.txt').read_text(), 'dog')
+
     def test_new_categories_share_class_ids_across_subdirectories_and_reopen(self):
         self.save("left", "cat")
         self.save("right", "dog")

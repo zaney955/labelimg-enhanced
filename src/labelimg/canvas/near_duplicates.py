@@ -1,6 +1,8 @@
 """Deterministic near-duplicate annotation-box detection."""
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from math import inf, nextafter
 
 
 DUPLICATE_LABEL_RISK = "duplicate-label"
@@ -23,7 +25,26 @@ class NearDuplicateCluster:
         return self.members.index(shape) + 1
 
 
-def detect_near_duplicate_clusters(shapes, edge_ratio=0.02, min_pixels=1.0):
+def _nearby_pairs(bounds, old, edge_ratio, min_pixels):
+    """The smaller-box tolerance can never exceed the current box's window."""
+    axes = [sorted((box[axis], i) for i, box in enumerate(bounds)) for axis in (0, 1)]
+    for i, box in enumerate(bounds):
+        if box in old:
+            continue
+        windows = []
+        for axis, values in enumerate(axes):
+            tolerance = max(min_pixels, (box[axis + 2] - box[axis]) * edge_ratio)
+            start = bisect_left(values, (nextafter(box[axis] - tolerance, -inf), -1))
+            end = bisect_right(values, (nextafter(box[axis] + tolerance, inf), len(bounds)))
+            windows.append((end - start, axis, start, end))
+        _, axis, start, end = min(windows)
+        for pos in range(start, end):
+            j = axes[axis][pos][1]
+            if j > i or (j < i and bounds[j] in old):
+                yield _pair_key(i, j)
+
+
+def detect_near_duplicate_clusters(shapes, edge_ratio=0.02, min_pixels=1.0, *, cache=None):
     """Return disjoint pairwise-close clusters in document order.
 
     Corresponding horizontal edges use the smaller box width for tolerance;
@@ -49,20 +70,22 @@ def detect_near_duplicate_clusters(shapes, edge_ratio=0.02, min_pixels=1.0):
 
     adjacency = [set() for _item in node_indexes]
     scores = {}
-    for left_index in range(len(node_indexes)):
-        for right_index in range(left_index + 1, len(node_indexes)):
-            score = _pair_score(
-                node_bounds[left_index],
-                node_bounds[right_index],
-                edge_ratio,
-                min_pixels,
-            )
-            if score is None:
-                continue
-            adjacency[left_index].add(right_index)
-            adjacency[right_index].add(left_index)
-            scores[(left_index, right_index)] = score
-
+    # Cache geometry only. Labels, signatures and document order are always live.
+    previous = cache or {}
+    if previous.get("tolerance") != (edge_ratio, min_pixels):
+        previous = {}
+    old = previous.get("bounds", set())
+    for (first, second), score in previous.get("edges", {}).items():
+        if first in bounds_to_node and second in bounds_to_node:
+            scores[_pair_key(bounds_to_node[first], bounds_to_node[second])] = score
+    for i, j in _nearby_pairs(node_bounds, old, edge_ratio, min_pixels):
+        score = _pair_score(node_bounds[i], node_bounds[j], edge_ratio, min_pixels)
+        if score is not None:
+            scores[i, j] = score
+    for i, j in scores:
+        adjacency[i].add(j)
+        adjacency[j].add(i)
+    components = {}
     clusters = []
     for component in _connected_components(adjacency):
         member_count = sum(
@@ -73,7 +96,13 @@ def detect_near_duplicate_clusters(shapes, edge_ratio=0.02, min_pixels=1.0):
         if len(component) == 1 or _is_complete(component, adjacency):
             groups = [tuple(sorted(component))]
         else:
-            groups = _split_component(component, adjacency, scores)
+            key = tuple(node_bounds[i] for i in sorted(component))
+            if key in previous.get("components", {}):
+                groups = [tuple(bounds_to_node[b] for b in group)
+                          for group in previous["components"][key]]
+            else:
+                groups = _split_component(component, adjacency, scores)
+            components[key] = tuple(tuple(node_bounds[i] for i in group) for group in groups)
         for nodes in groups:
             indexes = sorted(
                 shape_index
@@ -91,6 +120,13 @@ def detect_near_duplicate_clusters(shapes, edge_ratio=0.02, min_pixels=1.0):
                 signature=_cluster_signature(members),
             ))
 
+    if cache is not None:
+        cache.update(
+            tolerance=(edge_ratio, min_pixels),
+            bounds=set(node_bounds),
+            edges={(node_bounds[i], node_bounds[j]): value for (i, j), value in scores.items()},
+            components=components,
+        )
     clusters.sort(key=lambda cluster: min(
         shape_order[id(member)] for member in cluster.members
     ))
@@ -156,8 +192,9 @@ def _pair_score(first, second, edge_ratio, min_pixels):
 
 def _connected_components(adjacency):
     unseen = set(range(len(adjacency)))
-    while unseen:
-        start = min(unseen)
+    for start in range(len(adjacency)):
+        if start not in unseen:
+            continue
         pending = [start]
         component = set()
         while pending:

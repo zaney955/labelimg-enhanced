@@ -213,6 +213,8 @@ class ImageQualityCache:
     def summaries(self, image_paths, policy):
         """Bulk-load cache summaries without hashing image contents."""
         data = self._read()
+        if not data:
+            return {}
         results = {}
         for image_path in image_paths:
             image_path = os.path.abspath(os.fspath(image_path))

@@ -1,4 +1,6 @@
 import os
+import json
+from pathlib import Path
 import tempfile
 import time
 import unittest
@@ -69,6 +71,79 @@ class DirectoryLoadingTest(unittest.TestCase):
         loop.exec_()
         timer.stop()
         self.assertTrue(predicate())
+
+    def test_corrupt_first_image_falls_forward_and_all_bad_keeps_previous_workspace(self):
+        window = self.window
+        directory, good = self.directory('partial', 'b.png')
+        Path(directory, 'a.png').write_bytes(b'broken')
+        broken, bad = self.directory('invalid', 'bad.png')
+        Path(bad).write_bytes(b'broken')
+        with patch.object(window, 'error_message') as error:
+            window.start_directory_load(directory)
+            self.wait_until(lambda: not window._directory_load_jobs and not window._directory_projection_pending)
+            self.assertEqual(window.file_path, good)
+            self.assertEqual(window.cur_img_idx, 1)
+            error.assert_not_called()
+            previous = window.annotation_workspace
+            window.start_directory_load(broken)
+            self.wait_until(lambda: not window._directory_load_jobs)
+            error.assert_called_once()
+            self.assertIs(window.annotation_workspace, previous)
+            self.assertEqual((window.dir_name, window.file_path), (directory, good))
+
+    def test_stop_after_discovery_never_starts_scan(self):
+        directory, _ = self.directory('stop', 'a.png')
+        started, release = Event(), Event()
+
+        def wait_for_stop(*args):
+            started.set()
+            release.wait(5)
+            return ()
+
+        with patch('labelimg.files.ui.loading.discover_images', wait_for_stop), \
+                patch.object(AnnotationWorkspace, 'scan') as scan:
+            self.window.start_directory_load(directory)
+            self.assertTrue(started.wait(5))
+            self.window.stop_directory_load()
+            release.set()
+            self.wait_until(lambda: not self.window._directory_load_jobs)
+            scan.assert_not_called()
+
+    def test_indexed_rows_do_not_probe_disk_and_external_change_only_updates_its_row(self):
+        directory, first = self.directory('indexed', 'a.png')
+        others = [Path(directory, f'b{i}.png') for i in range(12)]
+        for path in others:
+            path.write_bytes(Path(first).read_bytes())
+            path.with_suffix('.xml').write_text('<annotation/>')
+        window = self.window
+        window.import_dir_images(directory)
+        with patch('os.path.isfile', side_effect=AssertionError('indexed lookup touched disk')):
+            for path in others:
+                window.update_file_list_item_status(str(path), refresh_view=False)
+        with patch.object(window, 'update_file_list_item_status') as update:
+            window._refresh_inactive_annotation_statuses([str(others[3].with_suffix('.xml'))])
+            update.assert_called_once_with(str(others[3]), refresh_view=False)
+
+    def test_removed_shared_collection_invalidates_inactive_rows_and_candidates(self):
+        directory, first = self.directory('collection', 'a.png')
+        paths = [Path(directory, name) for name in ('b.png', 'c.png')]
+        for image in paths:
+            image.write_bytes(Path(first).read_bytes())
+        target = Path(directory, 'collection.json')
+        target.write_text(json.dumps([
+            {'image': image.name, 'verified': True, 'annotations': [
+                {'label': 'dog', 'coordinates': {'x': 4, 'y': 4, 'width': 2, 'height': 2}}
+            ]} for image in paths
+        ]))
+        window = self.window
+        window.import_dir_images(directory)
+        self.assertIn('dog', window.candidate_labels)
+        target.rename(target.with_suffix('.backup'))
+        window._process_external_annotation_change()
+        for image in paths:
+            self.assertEqual(window.file_workspace_state(str(image))[:2], ('unannotated', 'unreviewed'))
+            self.assertFalse(window.file_annotation_labels(str(image)))
+        self.assertNotIn('dog', window.candidate_labels)
 
     def test_superseded_generation_cannot_replace_newer_directory(self):
         first, _first_path = self.directory("first", "first.png")

@@ -462,6 +462,7 @@ class MainWindow(
         self,
         file_path=None,
         prepared_image_data=_UNPREPARED_IMAGE_DATA,
+        *, prepared_document=_UNPREPARED_IMAGE_DATA,
     ):
         """Load the specified file, or the last opened file if None."""
         self._cancel_image_refinement()
@@ -484,7 +485,8 @@ class MainWindow(
                 supplied_format = None
         else:
             supplied_format = None
-        if supplied_format is None and file_path and os.path.isfile(file_path):
+        if (prepared_document is _UNPREPARED_IMAGE_DATA and supplied_format is None
+                and file_path and os.path.isfile(file_path)):
             try:
                 self.annotation_workspace.refresh_document_choices(
                     os.path.abspath(file_path)
@@ -496,7 +498,8 @@ class MainWindow(
                 )
                 return False
         if (
-            supplied_format is None
+            prepared_document is _UNPREPARED_IMAGE_DATA
+            and supplied_format is None
             and file_path
             and os.path.isfile(file_path)
             and not self._ensure_active_annotation_choice(
@@ -599,7 +602,8 @@ class MainWindow(
             else prepared_image_data)
         try:
             prepared_annotation = (
-                self.annotation_workspace.load(
+                prepared_document if prepared_document is not _UNPREPARED_IMAGE_DATA
+                else self.annotation_workspace.load(
                     annotation_path,
                     unicode_file_path,
                     annotation_image_data,
@@ -1450,22 +1454,47 @@ class MainWindow(
         else:
             self.import_dir_images(target_dir_path)
 
-    def _confirm_directory_class_mappings(self, workspace, image_paths, initial_index):
+    def _prepare_directory_selection(self, workspace, image_paths, initial_index):
+        """Validate a usable selection before releasing the previous session."""
         try:
             workspace.confirm_index_mappings()
-            if image_paths:
-                index = min(max(initial_index, 0), len(image_paths) - 1)
-                path = image_paths[index]
+        except YoloClassMappingDeclined:
+            return None
+        if not image_paths:
+            return 0, None, None
+        cache = self._ensure_image_decode_cache()
+        first = min(max(initial_index, 0), len(image_paths) - 1)
+        error = None
+        for offset in range(len(image_paths)):
+            index = (first + offset) % len(image_paths)
+            path = image_paths[index]
+            try:
+                image = (
+                    self._run_image_preparation(lambda _cancelled: cache.load(path))
+                    if self._requires_async_image_load(path) else cache.load(path)
+                )
+                if image is None or image.isNull():
+                    continue
                 workspace.refresh_document_choices(path)
                 if not self._ensure_active_annotation_choice(path, workspace=workspace):
-                    return False
+                    return None
                 workspace.confirm_image_class_mapping(path)
-        except YoloClassMappingDeclined:
-            return False
-        except AnnotationDocumentError as error:
+                document = workspace.load_for_image(path, cache.image_metadata(path, image))
+                return index, image, document
+            except (CancelledError, YoloClassMappingDeclined):
+                return None
+            except AnnotationDocumentError as exc:
+                error = exc
+            except OSError:
+                continue
+        if error is not None:
             self.error_message(tr('open.annotationTitle'), annotation_error_html(error))
-            return False
-        return True
+            if not self.file_path and not self.m_img_list:
+                # Keep invalid rows available for diagnosis on an empty workbench.
+                return first, None, None
+        else:
+            self.error_message(tr('open.fileTitle'), tr('open.invalidImage', path=image_paths[first]))
+        return None
 
     def import_dir_images(self, dir_path, initial_index=0):
         if not self.may_continue() or not dir_path:
@@ -1486,8 +1515,33 @@ class MainWindow(
         annotation_directory = self.default_save_dir or dir_path
         if annotation_directory and os.path.isdir(annotation_directory):
             staged.scan(annotation_directory)
-        if not self._confirm_directory_class_mappings(staged, image_paths, initial_index):
+        # Validate in the same order used by the final list. A damaged file at
+        # the head of a descending or state sort may not be first on disk.
+        state = self.file_list_controls.state
+        if state.sort_key != 'name' or state.descending:
+            def stored_status(path):
+                return staged.row_details(path)[0]
+
+            def annotation_state(path):
+                if state.sort_key != 'annotation':
+                    return 'unannotated'
+                status = stored_status(path)
+                return 'invalid' if status.invalid else 'annotated' if status.has_annotations else 'unannotated'
+
+            def review_state(path):
+                if state.sort_key != 'review':
+                    return 'unreviewed'
+                status = stored_status(path)
+                return 'questioned' if status.questioned else 'verified' if status.verified else 'unreviewed'
+
+            image_paths = state.project(
+                image_paths, dir_path, annotation_state, review_state, lambda _path: (),
+                include_advanced_filters=False,
+            ).ordered_paths
+        selection = self._prepare_directory_selection(staged, image_paths, initial_index)
+        if selection is None:
             return False
+        initial_index, prepared_image, prepared_document = selection
         self.workbench_session.commit_transition(
             self._workbench_transition_ticket
         )
@@ -1529,9 +1583,10 @@ class MainWindow(
         self.populate_file_list(image_paths)
         self._ensure_image_decode_cache().prepare_directory(image_paths)
 
-        if self.img_count:
-            self.cur_img_idx = min(max(initial_index, 0), self.img_count - 1)
-            self.load_file(self.m_img_list[self.cur_img_idx])
+        if self.img_count and prepared_image is not None:
+            target = image_paths[initial_index]
+            self.cur_img_idx = self.m_img_list.index(target)
+            self.load_file(target, prepared_image, prepared_document=prepared_document)
         else:
             self.cur_img_idx = 0
             self.reset_state(preserve_session=True)
@@ -1554,8 +1609,10 @@ class MainWindow(
             save_dir=self.default_save_dir, image_dir=dir_path,
             confirm_yolo_mapping=self._confirm_yolo_class_mapping,
         ) if changing_workspace else self.annotation_workspace
-        if not self._confirm_directory_class_mappings(replacement, image_paths, initial_index):
+        selection = self._prepare_directory_selection(replacement, image_paths, initial_index)
+        if selection is None:
             return False
+        initial_index, prepared_image, prepared_document = selection
         self.workbench_session.commit_transition(
             self._workbench_transition_ticket
         )
@@ -1594,7 +1651,8 @@ class MainWindow(
         all_paths = tuple(image_paths)
         self.m_img_list = list(all_paths)
         self.img_count = len(all_paths)
-        self._ensure_image_decode_cache().prepare_directory(all_paths)
+        if len(all_paths) <= 256:
+            self._ensure_image_decode_cache().prepare_directory(all_paths)
         from labelimg.files import FileListProjection
         self._file_list_projection = FileListProjection(
             os.path.abspath(self.dir_name),
@@ -1605,9 +1663,10 @@ class MainWindow(
         )
         if self.file_list_controls.state.search_active:
             self.apply_file_list_view(scroll_current=False)
-        if self.img_count:
-            self.cur_img_idx = min(max(initial_index, 0), self.img_count - 1)
-            self.load_file(self.m_img_list[self.cur_img_idx])
+        if self.img_count and prepared_image is not None:
+            target = image_paths[initial_index]
+            self.cur_img_idx = self.m_img_list.index(target)
+            self.load_file(target, prepared_image, prepared_document=prepared_document)
         else:
             self.cur_img_idx = 0
             self.reset_state(preserve_session=True)
@@ -1620,8 +1679,8 @@ class MainWindow(
     def _file_list_item(self, image_path, indexed=True):
         from labelimg.image_tools import quality_finding_text
         if indexed:
-            annotation_state, review_state, persistence_flags = (
-                self.file_workspace_state(image_path)
+            annotation_state, review_state, persistence_flags, labels = (
+                self.file_workspace_state(image_path, include_labels=True)
             )
         else:
             annotation_state = 'unannotated'
@@ -1633,7 +1692,7 @@ class MainWindow(
         item.setData(FILE_REVIEW_STATE_ROLE, review_state)
         item.setData(FILE_PERSISTENCE_FLAGS_ROLE, persistence_flags)
         item.setData(FILE_CATEGORY_LABELS_ROLE,
-                     tuple(self.file_annotation_labels(image_path)) if indexed else ())
+                     tuple(labels) if indexed else ())
         quality_result = self._quality_result_for_path(image_path)
         item.setData(
             FILE_QUALITY_FINDINGS_ROLE,
@@ -1648,6 +1707,13 @@ class MainWindow(
         item.setToolTip(image_path)
         return item
 
+    def _index_image_stems(self, paths, *, append=False):
+        if not append:
+            self._images_by_stem = {}
+        for path in paths:
+            stem = os.path.splitext(os.path.basename(path))[0].casefold()
+            self._images_by_stem.setdefault(stem, set()).add(path)
+
     def append_file_list_rows(self, image_paths, indexed=False):
         first = self.file_list_widget.count()
         items = [
@@ -1657,6 +1723,7 @@ class MainWindow(
         self.file_list_widget.addItems(items)
         for offset, path in enumerate(image_paths):
             self._file_row_by_path[path] = first + offset
+        self._index_image_stems(image_paths, append=True)
         state = self.file_list_controls.state
         if state.search_active or state.sort_key != 'name' or state.descending:
             self.apply_file_list_view(scroll_current=False)
@@ -1673,6 +1740,7 @@ class MainWindow(
         blocker = QSignalBlocker(self.file_list_widget)
         self.file_list_widget.clear()
         self.m_img_list = list(image_paths)
+        self._index_image_stems(self.m_img_list)
         self._file_row_by_path = {
             path: index for index, path in enumerate(self.m_img_list)
         }
