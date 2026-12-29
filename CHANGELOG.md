@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.0.3
+
+- Keep the file list in browsing order while editing, undoing or saving annotations. Status badges and filters update immediately. Sort by annotation state again or reload the directory to regroup files.
+- Zoom around the pointer with the mouse wheel. Use Alt+wheel to scroll vertically and Shift+wheel to scroll horizontally.
+- Speed up large-directory indexing and editing. Skip unreadable images when opening a directory and keep the current workspace open if no candidate loads.
+- Protect concurrent annotation edits during saves and recovery, flag invalid annotations and unresolved YOLO class IDs, and preserve fractional coordinates in YOLO files.
+- Reject unsupported high-bit-depth and animated PNGs before image processing to avoid silent loss of image data.
+- Pin PyQt5 to 5.15.11 to prevent native crashes during startup and image I/O on Windows and Linux with Python 3.14.
+
 ## 3.0.2
 
 - Make Windows network-drive deletions and annotation cleanup recoverable. Verify a local Recycle Bin copy before removing the network original, and restore from File → Recent File Operations without overwriting an existing file.
